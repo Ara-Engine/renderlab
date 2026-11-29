@@ -186,8 +186,15 @@ fn shade(s:Surface, input:SurfaceInput) -> vec3<f32> {
         specular=mix(specular,min(traced.rgb*reflectance,vec3<f32>(65504.0)),traced.w);
     }
     var exposed=min(diffuse+specular,vec3<f32>(65504.0));
+    let use_rdi=direct_local_ready() && rl_term(RL_TERM_LIGHTS) && rl_term(RL_TERM_BRDF) && !SPECULAR_AA;
+    if use_rdi {
+        let local_d=direct_local_diffuse(n)*base*((1.0-metal)/PI);
+        let local_s=direct_local_specular(input,n,v,base,metal,rough);
+        exposed=min(exposed+local_d+local_s,vec3<f32>(65504.0));
+    }
     for(var i=0u;i<light_count();i+=1u) {
         let light=light_sample_untinted(i,input);
+        if use_rdi && light_is_local(light) { continue; }
         // Conservative clusters include zero-incidence candidates. The unfiltered
         // BRDF also returns exact zero below its shading hemisphere. Keep that
         // material-specific decision here, leaving user programs unrestricted.

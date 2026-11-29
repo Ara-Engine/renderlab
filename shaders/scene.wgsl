@@ -377,6 +377,23 @@ fn brdf(n:vec3<f32>, v:vec3<f32>, l:vec3<f32>, base:vec3<f32>, metal:f32, rough:
     // Declared initial diffuse model: plain nonmetallic Lambert.
     return (base*((1.0-metal)/PI)+d*visibility*fresnel)*nl;
 }
+fn brdf_specular(n:vec3<f32>, v:vec3<f32>, l:vec3<f32>, base:vec3<f32>, metal:f32, rough:f32) -> vec3<f32> {
+    let nl=max(dot(n,l),0.0);
+    if nl<=0.0 || dot(l+v,l+v)<1e-20 { return vec3<f32>(0.0); }
+    let nv=max(dot(n,v),1e-7);
+    let h=unit_normal(l+v);
+    let nh=max(dot(n,h),0.0);
+    let vh=clamp(dot(v,h),0.0,1.0);
+    let alpha=max(rough*rough,1e-4);
+    let a2=min(alpha*alpha+rl_hit_variance,1.0);
+    let c=cross(n,h);
+    let denom=max(dot(c,c)+a2*nh*nh,1e-20);
+    let d=a2/(PI*denom*denom);
+    let visibility=0.5/max(nl*sqrt(a2+(1.0-a2)*nv*nv)+nv*sqrt(a2+(1.0-a2)*nl*nl),1e-20);
+    let f0=vec3<f32>(0.04)*(1.0-metal)+base*metal;
+    let fresnel=f0+(vec3<f32>(1.0)-f0)*pow(1.0-vh,5.0);
+    return d*visibility*fresnel*nl;
+}
 @vertex fn vs_present(@builtin(vertex_index) id:u32) -> @builtin(position) vec4<f32> {
     let xy=vec2<f32>(f32((id<<1u)&2u),f32(id&2u));
     return vec4<f32>(xy*2.0-vec2<f32>(1.0),0.0,1.0);

@@ -839,7 +839,8 @@ fn rgi_request_missing_cell() {
                 }
                 let prev_eye=fg_previous_eye();
                 let prev_dist=length(prev_world-prev_eye);
-                let prev_ld=i32(rgi_log_depth_encode(prev_dist));
+                let prev_pa=fg_previous_pixel_angle();
+                let prev_plane_tol=max(5.0*prev_pa*max(prev_dist,0.05),0.025);
 
                 var h_sky=array<vec3<f32>,4>(vec3<f32>(0.0),vec3<f32>(0.0),vec3<f32>(0.0),vec3<f32>(0.0));
                 var h_bnc=array<vec3<f32>,4>(vec3<f32>(0.0),vec3<f32>(0.0),vec3<f32>(0.0),vec3<f32>(0.0));
@@ -847,12 +848,16 @@ fn rgi_request_missing_cell() {
                 var hn_sum=0.0;
 
                 if fg_camera_still() && !g_c.moved {
-                    let th=rgi_load_sh(rbank,h_idx,half_px);
-                    if th.valid && th.ph4==ph4 && dot(th.normal,g_c.normal)>=0.94 && abs(i32(th.log_depth)-prev_ld)<=2 {
-                        h_sky=th.sky;
-                        h_bnc=th.bounce;
-                        hw_sum=1.0;
-                        hn_sum=f32(th.hist_n);
+                    let pg=rgi_load_geom(rbank,h_idx,half_px);
+                    let dp_p=pg.world-prev_world;
+                    if pg.valid && pg.ph==g_c.ph && dot(pg.normal,g_c.normal)>=0.94 && max(abs(dot(g_c.normal,dp_p)),abs(dot(pg.normal,dp_p)))<=prev_plane_tol {
+                        let th=rgi_load_sh(rbank,h_idx,half_px);
+                        if th.valid {
+                            h_sky=th.sky;
+                            h_bnc=th.bounce;
+                            hw_sum=1.0;
+                            hn_sum=f32(th.hist_n);
+                        }
                     }
                 }
                 if hw_sum<=1e-4 {
@@ -865,10 +870,13 @@ fn rgi_request_missing_cell() {
                             let o=vec2<i32>(i32(k&1u),i32(k>>1u));
                             let q=base_h+o;
                             if any(q<vec2<i32>(0)) || any(q>=vec2<i32>(h_size)) {continue;}
-                            let th=rgi_load_sh(rbank,u32(q.y)*h_size.x+u32(q.x),half_px);
-                            if !th.valid || th.ph4!=ph4 {continue;}
-                            if dot(th.normal,g_c.normal)<0.90 {continue;}
-                            if abs(i32(th.log_depth)-prev_ld)>2 {continue;}
+                            let q_idx=u32(q.y)*h_size.x+u32(q.x);
+                            let pg=rgi_load_geom(rbank,q_idx,half_px);
+                            if !pg.valid || pg.ph!=g_c.ph || dot(pg.normal,g_c.normal)<0.90 {continue;}
+                            let dp_p=pg.world-prev_world;
+                            if max(abs(dot(g_c.normal,dp_p)),abs(dot(pg.normal,dp_p)))>prev_plane_tol {continue;}
+                            let th=rgi_load_sh(rbank,q_idx,half_px);
+                            if !th.valid {continue;}
                             let bw=select(1.0-fr.x,fr.x,o.x!=0)*select(1.0-fr.y,fr.y,o.y!=0);
                             if bw<=1e-5 {continue;}
                             hw_sum+=bw;
@@ -928,7 +936,7 @@ fn rgi_request_missing_cell() {
                             let scale=clamp(hb_y,b_lo,b_hi)/hb_y;
                             for(var j=0u;j<4u;j+=1u) {h_bnc[j]*=scale;}
                         }
-                        let min_a=select(select(0.04,0.12,moving),0.35,relight);
+                        let min_a=select(select(0.035,0.09,moving),0.35,relight);
                         let alpha=select(max(1.0/(old_n+1.0),min_a),min_a,old_n>=14.5);
                         for(var j=0u;j<4u;j+=1u) {
                             sky_sh[j]=mix(h_sky[j],sky_sh[j],alpha);
@@ -1057,7 +1065,7 @@ fn rgi_filter_pass(id:vec2<u32>,step:i32,src_bank:u32,dst_bank:u32) {
 }
 
 @compute @workgroup_size(8,4) fn rgi_filter_3(@builtin(global_invocation_id) id:vec3<u32>) {
-    rgi_filter_pass(id.xy,1,fg_read_bank(),2u);
+    rgi_filter_pass(id.xy,4,fg_read_bank(),2u);
 }
 
 // ============================================================================================

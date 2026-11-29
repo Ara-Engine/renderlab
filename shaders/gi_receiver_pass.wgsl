@@ -1,17 +1,158 @@
 // GI receiver output: 48 bytes/pixel, two f32 scales and 39 snorm8 coefficients and a flag
-// byte. A negative sky scale: no value; the flag byte (the last) set: the sky and bounce slots
-// are absolute (gi_rx_absolute: a final-gather record).
+// byte. A negative sky scale: no value; flag byte > 0.5: absolute final-gather record
+// (gi_rx_absolute); flag byte > 0.875: ReSTIR DI local-light diffuse tail is also populated.
 // Three vector words retain the original byte layout, with vector loads/stores.
 struct GiPrepared { r0:vec4<u32>, r1:vec4<u32>, r2:vec4<u32> };
 @group(0) @binding(68) var<storage,read_write> gi_prepared:array<GiPrepared>;
+
+var<private> rl_rdi_valid:bool;
+var<private> rl_rdi_irrad:vec3<f32>;
+var<private> rl_rdi_dir:vec3<f32>;
+var<private> rl_rdi_smooth_n:vec3<f32>;
+var<private> rl_rdi_sharp:f32;
+
+fn rdi_local_load(at:u32, n_px:u32)->vec4<u32> {
+    let slot=n_px+(at/3u);
+    if slot>=arrayLength(&gi_prepared) { return vec4<u32>(0u); }
+    let rem=at%3u;
+    if rem==0u { return gi_prepared[slot].r0; }
+    if rem==1u { return gi_prepared[slot].r1; }
+    return gi_prepared[slot].r2;
+}
+fn rdi_local_store(at:u32, n_px:u32, v:vec4<u32>) {
+    let slot=n_px+(at/3u);
+    if slot>=arrayLength(&gi_prepared) { return; }
+    let rem=at%3u;
+    if rem==0u { gi_prepared[slot].r0=v; }
+    else if rem==1u { gi_prepared[slot].r1=v; }
+    else { gi_prepared[slot].r2=v; }
+}
+fn rl_rdi_oct_dec(bits:u32)->vec3<f32> {
+    let p=vec2<f32>(f32(bits&255u),f32((bits>>8u)&255u))*(2.0/254.0)-vec2<f32>(1.0);
+    var n=vec3<f32>(p.x,p.y,1.0-abs(p.x)-abs(p.y));
+    let t=max(-n.z,0.0);
+    n.x+=select(t,-t,n.x>=0.0);
+    n.y+=select(t,-t,n.y>=0.0);
+    return normalize(n);
+}
+fn rl_rdi_hash(x:u32)->u32 {
+    var h=x*0x9e3779b1u;h^=h>>16u;h*=0x85ebca6bu;h^=h>>13u;h*=0xc2b2ae35u;h^=h>>16u;return h;
+}
+fn rl_rdi_fade(word:u32, visibility:f32)->f32 {
+    let fade=word>>24u;
+    if fade==0u { return visibility; }
+    return mix(1.0,visibility,f32(fade)/255.0);
+}
+// Replaced by shade_source_for with rl_blocked when reflections/software BVH are bound in shading.
+fn rl_rdi_spec_vis(input:SurfaceInput, s:LightSample, u:vec2<f32>)->f32 {
+    return light_visibility(input,s);
+}
+fn rl_rdi_direct_ready_impl()->bool {
+    return rl_rdi_valid;
+}
+fn rl_rdi_direct_diffuse_impl(n:vec3<f32>)->vec3<f32> {
+    if !rl_rdi_valid { return vec3<f32>(0.0); }
+    let cos_s=max(dot(rl_rdi_smooth_n,rl_rdi_dir),0.12);
+    let cos_m=max(dot(n,rl_rdi_dir),0.0);
+    let ratio=clamp(cos_m/cos_s,0.0,2.0);
+    return rl_rdi_irrad*mix(1.0,ratio,rl_rdi_sharp);
+}
+fn rl_rdi_direct_specular_impl(input:SurfaceInput, n:vec3<f32>, v:vec3<f32>, base:vec3<f32>, metal:f32, rough:f32)->vec3<f32> {
+    if !rl_rdi_valid || !rl_term(RL_TERM_LIGHTS) { return vec3<f32>(0.0); }
+    // Matte dielectrics (f0=0.04, rough >= 0.55) reuse the denoised ReSTIR DI irradiance &
+    // dominant direction with zero extra shadow rays.
+    if rough>=0.55 && metal<0.05 {
+        let ndl=max(dot(n,rl_rdi_dir),0.15);
+        return min(rl_rdi_irrad*(brdf_specular(n,v,rl_rdi_dir,base,metal,rough)/ndl),vec3<f32>(65504.0));
+    }
+    let total=rl_light_total();
+    var spec_out=vec3<f32>(0.0);
+    var w_sum=0.0;
+    var top0_i=0xffffffffu; var top0_w=0.0; var top0_spec=vec3<f32>(0.0); var top0_s:LightSample;
+    var top1_i=0xffffffffu; var top1_w=0.0; var top1_spec=vec3<f32>(0.0); var top1_s:LightSample;
+    var ris_i=0xffffffffu; var ris_w=0.0; var ris_spec=vec3<f32>(0.0); var ris_s:LightSample;
+    let frame=rl_light_frame.info.z;
+    let px=vec2<u32>(bitcast<u32>(input.receiver.pixel.x),bitcast<u32>(input.receiver.pixel.y));
+    let h0=rl_rdi_hash((px.x*0x9e3779b1u)^(px.y*0x85ebca6bu)^(frame*0xc2b2ae35u));
+    let h1=rl_rdi_hash(h0^0x517cc1b7u);
+    let h2=rl_rdi_hash(h1^0x27d4eb2fu);
+    var u_sel=f32(h0&0xffffu)*(1.0/65536.0);
+    let u_disk=vec2<f32>(f32(h1&0xffffu)*(1.0/65536.0),f32(h2&0xffffu)*(1.0/65536.0));
+
+    for(var i=0u;i<total;i+=1u) {
+        let idx=rl_light_index(i);
+        if idx>=lighting.count || lights[idx].kind.x==0u { continue; }
+        let s=light_sample_untinted(i,input);
+        if s.attenuation==0.0 || dot(n,s.direction)<=0.0 { continue; }
+        let resp=brdf_specular(n,v,s.direction,base,metal,rough);
+        let c=exposed_product(s.intensity,resp*s.attenuation);
+        let w=dot(c,vec3<f32>(0.2126,0.7152,0.0722));
+        if w<=1e-6 { continue; }
+        if lights[idx].kind.w==0u || !rl_term(RL_TERM_SHADOWS) {
+            spec_out=min(spec_out+c,vec3<f32>(65504.0));
+            continue;
+        }
+        w_sum+=w;
+        if w>top0_w {
+            top1_i=top0_i; top1_w=top0_w; top1_spec=top0_spec; top1_s=top0_s;
+            top0_i=idx; top0_w=w; top0_spec=c; top0_s=s;
+        } else if w>top1_w {
+            top1_i=idx; top1_w=w; top1_spec=c; top1_s=s;
+        }
+        let prob=w/max(w_sum,1e-30);
+        if u_sel<prob {
+            ris_i=idx; ris_w=w; ris_spec=c; ris_s=s;
+            u_sel=u_sel/max(prob,1e-7);
+        } else {
+            u_sel=(u_sel-prob)/max(1.0-prob,1e-7);
+        }
+    }
+
+    if w_sum<=1e-5 { return spec_out; }
+    // Sharp glossy/mirror surfaces (gold sphere, wet puddle): directly test the 1-2 dominant
+    // specular lights when they carry >=85% of total specular energy (zero highlight flicker).
+    if rough<0.30 && top0_i!=0xffffffffu && (top0_w+top1_w)>=0.85*w_sum {
+        let v0=rl_rdi_spec_vis(input,top0_s,u_disk);
+        spec_out=min(spec_out+top0_spec*v0,vec3<f32>(65504.0));
+        if top1_i!=0xffffffffu && top1_w>0.03*top0_w {
+            let u_disk2=fract(u_disk+vec2<f32>(0.381966,0.618034));
+            let v1=rl_rdi_spec_vis(input,top1_s,u_disk2);
+            spec_out=min(spec_out+top1_spec*v1,vec3<f32>(65504.0));
+        }
+        return spec_out;
+    }
+    if ris_i!=0xffffffffu && ris_w>0.0 {
+        let vis=rl_rdi_spec_vis(input,ris_s,u_disk);
+        let weight=min(w_sum/max(ris_w,1e-30),8.0);
+        spec_out=min(spec_out+ris_spec*(vis*weight),vec3<f32>(65504.0));
+    }
+    return spec_out;
+}
+
 fn gi_pass_load(input:SurfaceInput,id:vec2<u32>,size:vec2<u32>) {
     let at=id.y*size.x+id.x;
     let a=gi_prepared[at].r0;let b=gi_prepared[at].r1;let c=gi_prepared[at].r2;
     let scales=bitcast<vec2<f32>>(a.xy);
     gi_rx_valid=scales.x>=0.0;
-    gi_rx_absolute=unpack4x8snorm(c.w).w>0.5;
+    let flag_w=unpack4x8snorm(c.w).w;
+    gi_rx_absolute=flag_w>0.5;
+    rl_rdi_valid=flag_w>0.875;
     let bounce_scale=scales.y;
     gi_rx_normal=unit_normal(gi_bin_source(gi_viewed_normal(input.receiver.world,input.receiver.geometric),input.normal));
+    if rl_rdi_valid {
+        let d=rdi_local_load(at,size.x*size.y);
+        if d.w!=0u {
+            let rg=unpack2x16float(d.x);
+            let bs=unpack2x16float(d.y);
+            rl_rdi_irrad=vec3<f32>(rg.x,rg.y,bs.x);
+            rl_rdi_sharp=bs.y;
+            rl_rdi_dir=rl_rdi_oct_dec(d.z);
+            let sn=select(gi_rx_normal,unit_normal(input.normal),dot(input.normal,input.normal)>1e-12);
+            rl_rdi_smooth_n=select(sn,-sn,dot(sn,gi_rx_normal)<0.0);
+        } else {
+            rl_rdi_valid=false;
+        }
+    }
     gi_rx_sky[0u]=vec3<f32>(unpack4x8snorm(a.z).x,unpack4x8snorm(a.z).y,unpack4x8snorm(a.z).z)*scales.x;
     gi_rx_sky[1u]=vec3<f32>(unpack4x8snorm(a.z).w,unpack4x8snorm(a.w).x,unpack4x8snorm(a.w).y)*scales.x;
     gi_rx_sky[2u]=vec3<f32>(unpack4x8snorm(a.w).z,unpack4x8snorm(a.w).w,unpack4x8snorm(b.x).x)*scales.x;
@@ -30,7 +171,8 @@ fn gi_pass_load(input:SurfaceInput,id:vec2<u32>,size:vec2<u32>) {
 // The prepared lookup (gi_rx_*) as pixel `at`'s 48-byte record. Final-gather records
 // (gi_rx_absolute) apply a zero-mean +/-0.5 LSB triangular dither before snorm8 packing so
 // smooth per-pixel emitter gradients show zero 1/127 quantization contour bands.
-fn gi_rx_store_with_dither(at:u32,d:f32) {
+// `flag_w`: 0.0 = cache, 0.75 = final gather (rgi only), 1.0 = final gather + ReSTIR DI local tail.
+fn gi_rx_store_with_flag(at:u32,d:f32,flag_w:f32) {
     var sky=0.0;var bounce=0.0;
     sky=max(sky,max(max(abs(gi_rx_sky[0u]).x,abs(gi_rx_sky[0u]).y),abs(gi_rx_sky[0u]).z));
     sky=max(sky,max(max(abs(gi_rx_sky[1u]).x,abs(gi_rx_sky[1u]).y),abs(gi_rx_sky[1u]).z));
@@ -56,10 +198,13 @@ fn gi_rx_store_with_dither(at:u32,d:f32) {
     let q6=pack4x8snorm(vec4<f32>(gi_rx_sky[8u].x/ss,gi_rx_sky[8u].y/ss,gi_rx_sky[8u].z/ss,gi_rx_bounce[0u].x/bs)+dv);
     let q7=pack4x8snorm(vec4<f32>(gi_rx_bounce[0u].y,gi_rx_bounce[0u].z,gi_rx_bounce[1u].x,gi_rx_bounce[1u].y)/vec4<f32>(bs)+dv);
     let q8=pack4x8snorm(vec4<f32>(gi_rx_bounce[1u].z,gi_rx_bounce[2u].x,gi_rx_bounce[2u].y,gi_rx_bounce[2u].z)/vec4<f32>(bs)+dv);
-    let q9=pack4x8snorm(vec4<f32>(gi_rx_bounce[3u].x/bs+d,gi_rx_bounce[3u].y/bs+d,gi_rx_bounce[3u].z/bs+d,select(0.0,1.0,gi_rx_absolute)));
+    let q9=pack4x8snorm(vec4<f32>(gi_rx_bounce[3u].x/bs+d,gi_rx_bounce[3u].y/bs+d,gi_rx_bounce[3u].z/bs+d,flag_w));
     gi_prepared[at].r0=vec4<u32>(bitcast<vec2<u32>>(vec2<f32>(select(-1.0,sky,gi_rx_valid),bounce)),q0,q1);
     gi_prepared[at].r1=vec4<u32>(q2,q3,q4,q5);
     gi_prepared[at].r2=vec4<u32>(q6,q7,q8,q9);
+}
+fn gi_rx_store_with_dither(at:u32,d:f32) {
+    gi_rx_store_with_flag(at,d,select(0.0,0.75,gi_rx_absolute));
 }
 fn gi_rx_store_at(at:u32) {
     gi_rx_store_with_dither(at,0.0);
@@ -84,11 +229,7 @@ fn gi_rx_store_at(at:u32) {
     gi_rx_store_at(id.y*size.x+id.x);
 }
 
-// ---- final gather shared helpers + per-pixel direct analytical area emitters ----
-// Indirect GI (sky L1 + multi-bounce L1) runs in shaders/restir_gi.wgsl (1-SPP ReSTIR GI:
-// rgi_sample, rgi_spatial, rgi_resolve). Direct analytical emissive area lights
-// (n <= FG_DIRECT_EMITTERS) run at full pixel resolution (`fg_direct_trace` + `fg_direct_atrous_1..16`)
-// until Slice 2 folds them into unified ReSTIR DI.
+// ---- shared final-gather helpers for ReSTIR GI (restir_gi.wgsl) & ReSTIR DI (restir_di.wgsl) ----
 const FG_NON_RT:bool=false;
 fn fg_write_bank()->u32 { return fg_state[2]&1u; }
 fn fg_read_bank()->u32 { return 1u-(fg_state[2]&1u); }
@@ -96,11 +237,7 @@ fn fg_read_bank()->u32 { return 1u-(fg_state[2]&1u); }
 fn fg_hash(x:u32)->u32 {
     var h=x*0x9e3779b1u;h^=h>>16u;h*=0x85ebca6bu;h^=h>>13u;h*=0xc2b2ae35u;h^=h>>16u;return h;
 }
-// Hierarchical 3-level Owen-XOR Graeco-Latin doubly-stratified 2D blue-noise tile (64x64 period):
-// every 4x4 window covers all 16 sub-cells, every row/col covers all 4 strata on u1 and u2,
-// level-1/level-2 tile offsets decorrelate atrous step=4/8/16 taps with zero 8px or 16px
-// collisions, and 4D Sobol XOR temporal bits keep (u0, u1, u2, u3) pairwise orthogonal so both
-// triangles of a 2-tri quad cover all 4 strata equally in the 1-spp path with low EMA edge bias.
+// Hierarchical 3-level Owen-XOR Graeco-Latin doubly-stratified 2D blue-noise tile (64x64 period).
 fn fg_rand4(id:vec2<u32>,frame:u32)->vec4<f32> {
     let gl=array<u32,16>(0u,14u,9u,7u,11u,5u,2u,12u,13u,3u,4u,10u,6u,8u,15u,1u);
     let p=(id.x&3u)|((id.y&3u)<<2u);
@@ -133,27 +270,11 @@ fn fg_rand4(id:vec2<u32>,frame:u32)->vec4<f32> {
     let s_u0=vdc16[frame&15u]^o0;
     let j0=fract(f32(ph3&0xffffu)*(1.0/65536.0)+0.6180339887*f);
     let u0=(f32(s_u0)+j0)*(1.0/16.0);
-    // Independent 4th uniform for horizon-clipped quad subtriangle selection (orthogonal to u0/u1/u2).
     let o3=((((g2>>2u)&3u)+((g2&3u)<<2u))^t1^t2)&15u;
     let s_u3=vdc16[((frame^(frame>>2u))^(b4<<3u))&15u]^o3;
     let j3=fract(f32(ph4&0xffffu)*(1.0/65536.0)+0.3819660113*f);
     let u3=(f32(s_u3)+j3)*(1.0/16.0);
     return vec4<f32>(u0,u1,u2,u3);
-}
-fn fg_oct_encode(n:vec3<f32>)->u32 {
-    let l1=max(abs(n.x)+abs(n.y)+abs(n.z),1e-8);
-    var p=n.xy/l1;
-    if n.z<0.0 { p=(vec2<f32>(1.0)-abs(p.yx))*select(vec2<f32>(-1.0),vec2<f32>(1.0),p>=vec2<f32>(0.0)); }
-    let q=vec2<u32>(clamp(round((p*0.5+0.5)*4095.0),vec2<f32>(0.0),vec2<f32>(4095.0)));
-    return q.x|(q.y<<12u);
-}
-fn fg_oct_decode(bits:u32)->vec3<f32> {
-    let p=vec2<f32>(f32(bits&4095u),f32((bits>>12u)&4095u))*(2.0/4095.0)-vec2<f32>(1.0);
-    var n=vec3<f32>(p.x,p.y,1.0-abs(p.x)-abs(p.y));
-    let t=max(-n.z,0.0);
-    n.x+=select(t,-t,n.x>=0.0);
-    n.y+=select(t,-t,n.y>=0.0);
-    return normalize(n);
 }
 
 struct FgSurface { world:vec3<f32>, prev_world:vec3<f32>, normal:vec3<f32>, shading:vec3<f32>, epsilon:f32, placement:u32, moved:bool };
@@ -197,20 +318,6 @@ fn fg_surface_at(id:vec2<u32>,size:vec2<u32>,shading:bool)->FgSurface {
     s.placement=record.x;
     return s;
 }
-fn fg_aniso_dist(delta:vec3<f32>,n:vec3<f32>,point:vec3<f32>,scale:f32,min_cos:f32)->f32 {
-    let v=lighting.eye-point;
-    let v2=max(dot(v,v),1e-12);
-    let vn=dot(v,n);
-    let view_cos=max(abs(vn)*inverseSqrt(v2),min_cos);
-    let proj=v-n*vn;
-    let p2=dot(proj,proj);
-    if p2<=1e-10 {return length(delta)/max(scale,1e-6);}
-    let u=proj*inverseSqrt(p2);
-    let d_par=dot(delta,u);
-    let d_perp=delta-u*d_par;
-    let scaled_par=d_par*view_cos;
-    return sqrt(scaled_par*scaled_par+dot(d_perp,d_perp))/max(scale,1e-6);
-}
 fn fg_basis(n:vec3<f32>)->mat3x3<f32> {
     let s=select(-1.0,1.0,n.z>=0.0);
     let a=-1.0/(s+n.z);let b=n.x*n.y*a;
@@ -218,15 +325,9 @@ fn fg_basis(n:vec3<f32>)->mat3x3<f32> {
 }
 fn fg_luminance(c:vec3<f32>)->f32 { return dot(c,vec3<f32>(0.2126,0.7152,0.0722)); }
 
-// Group 2 bindings:
-//   30: cache external request list + seen bitset + ray counters
-//   31: fg_state (42-word frame header)
-//   32: fg_direct_guide (2 banks x 8 B guide + 16 B per-pixel analytical unshadowed U & F_dir)
-//   33: fg_direct_data (2 banks x 16 B pre-filter temporal ratio history + 2 x 8 B à-trous ping/pong)
+// Shared Group 2 header bindings for ReSTIR GI (34, 35) and ReSTIR DI (32, 33):
 @group(2) @binding(30) var<storage,read_write> fg_requests:array<atomic<u32>>;
 @group(2) @binding(31) var<storage,read_write> fg_state:array<u32>;
-@group(2) @binding(32) var<storage,read_write> fg_direct_guide:array<vec2<u32>>;
-@group(2) @binding(33) var<storage,read_write> fg_direct_data:array<vec2<u32>>;
 
 const FG_REQUESTS_MAX:u32=16384u;
 const FG_SEEN:u32=4u+4u*FG_REQUESTS_MAX;
@@ -237,7 +338,8 @@ fn fg_touch(slot:u32) {
 }
 
 // Header words in fg_state:
-//   0: flags (bit 0: recently_changed; bit 1: emitter_moved; bit 2: direct_step16; bit 3: camera_still; bit 4: direct_allowed; bit 5: global_relight)
+//   0: flags (bit 0: recently_changed; bit 1: emitter_moved; bit 2: unused; bit 3: camera_still;
+//             bit 4: direct_allowed; bit 5: global_relight; bit 6: local_lights_changed; bit 7: rdi_has_local)
 //   1: gather_frame
 //   2: bank parity (0 or 1; write_bank = parity, read_bank = 1 - parity)
 //   3: has_prev (1 when words 4..40 hold valid previous-frame unjittered camera state)
@@ -245,12 +347,11 @@ fn fg_touch(slot:u32) {
 //   20..36: previous jittered inverse view-projection mat4x4<f32>
 //   36..39: previous eye xyz
 //   39: previous pixel angle (radians)
-//   40: GPU-persistent previous estimator mode (0 = none/reset, 1 = direct <=64, 2 = indirect)
+//   40: GPU-persistent previous estimator mode
 //   41: previous frame exposure (f32 bits)
 const FG_STATE_HEAD:u32=42u;
 fn fg_recently_changed()->bool { return (fg_state[0]&1u)!=0u; }
 fn fg_emitter_moved()->bool { return (fg_state[0]&2u)!=0u; }
-fn fg_direct_step16()->bool { return (fg_state[0]&4u)!=0u; }
 fn fg_camera_still()->bool { return (fg_state[0]&8u)!=0u; }
 fn fg_direct_allowed()->bool { return (fg_state[0]&16u)!=0u; }
 fn fg_global_relight()->bool { return (fg_state[0]&32u)!=0u; }
@@ -290,20 +391,6 @@ fn fg_world_at(p:vec2<u32>,size:vec2<u32>,dist:f32)->vec3<f32> {
     return fg_world_from_inv(p,size,dist,primary_frame.inverse);
 }
 
-// Guide & direct buffer accessors.
-fn fg_guide_idx(at:u32,n_px:u32,bank:u32)->u32 { return bank*n_px+at; }
-fn fg_u_idx(at:u32,n_px:u32)->u32 { return 2u*n_px+2u*at; }
-fn fg_hist_idx(at:u32,n_px:u32,bank:u32)->u32 { return (bank*2u)*n_px+2u*at; }
-fn fg_ping_idx(at:u32,n_px:u32)->u32 { return 4u*n_px+at; }
-fn fg_pong_idx(at:u32,n_px:u32)->u32 { return 5u*n_px+at; }
-
-fn fg_direct_emitters()->bool {
-    if !fg_direct_allowed() {return false;}
-    let n=gi_word(GI_H_EMITTER_COUNT);
-    return n>0u && n<=FG_DIRECT_EMITTERS;
-}
-const FG_DIRECT_EMITTERS:u32=64u;
-
 // Projects a world point into previous-frame pixel coordinates (z > 0 when inside the screen).
 fn fg_reproject_pixel(world:vec3<f32>,size:vec2<u32>)->vec3<f32> {
     if fg_state[3]==0u {return vec3<f32>(0.0,0.0,-1.0);}
@@ -315,13 +402,9 @@ fn fg_reproject_pixel(world:vec3<f32>,size:vec2<u32>)->vec3<f32> {
     return vec3<f32>(uv*vec2<f32>(size),1.0);
 }
 
-// ============================================================================================
-// Per-pixel tile-classified direct analytical area-emitter pass (n <= FG_DIRECT_EMITTERS)
-// ============================================================================================
-// Backface culling for closed multi-triangle emitters (boxes/bulbs/cylinders, e.g. e_panel):
-// double-sided thin sheets or 1-2 triangle quads emit from both sides, while single-sided
-// materials and multi-triangle solids emit only from front-facing triangles (e1,e2 already
-// normalized to source-front winding by gi_emitters_build even for mirrored placements).
+// Backface culling for closed multi-triangle emitters (boxes/bulbs/cylinders): double-sided thin
+// sheets or 1-2 triangle quads emit from both sides, while single-sided materials and multi-tri
+// solids emit only from front-facing triangles (e1,e2 normalized by gi_emitters_build).
 fn fg_emitter_faces(r:u32,a:vec3<f32>,e1:vec3<f32>,e2:vec3<f32>,q:vec3<f32>)->bool {
     let batch=gi_word(r+12u);
     let place=gi_word(r+13u);
@@ -334,7 +417,6 @@ fn fg_emitter_faces(r:u32,a:vec3<f32>,e1:vec3<f32>,e2:vec3<f32>,q:vec3<f32>)->bo
 }
 
 // Exact horizon-clipped uniform sampling on triangle (a, a+e1, a+e2) above receiver plane (q, n).
-// Returns (sample_world_pos, clipped_area); clipped_area == 0 when entirely below horizon.
 struct FgClipSample { pos:vec3<f32>, area:f32 };
 fn fg_sample_clipped_tri(q:vec3<f32>,n:vec3<f32>,a:vec3<f32>,e1:vec3<f32>,e2:vec3<f32>,u:vec3<f32>)->FgClipSample {
     let v0=a-q;let v1=a+e1-q;let v2=a+e2-q;
@@ -363,775 +445,7 @@ fn fg_sample_clipped_tri(q:vec3<f32>,n:vec3<f32>,a:vec3<f32>,e1:vec3<f32>,e2:vec
     return FgClipSample(q+rel,total);
 }
 
-struct FgDirectHist { s:vec3<f32>, g:vec3<f32>, n:f32, pen:f32 };
-fn fg_load_direct_hist(at:u32,n_px:u32,bank:u32)->FgDirectHist {
-    let idx=fg_hist_idx(at,n_px,bank);
-    let w0=fg_direct_data[idx];
-    let w1=fg_direct_data[idx+1u];
-    let sg=unpack2x16float(w0.x);
-    let bg=unpack2x16float(w0.y);
-    let gb=unpack2x16float(w1.x);
-    let np=unpack2x16float(w1.y);
-    return FgDirectHist(vec3<f32>(sg.x,sg.y,bg.x),vec3<f32>(bg.y,gb.x,gb.y),np.x,np.y);
+// ReSTIR DI handles ALL listed emissive triangles when direct_allowed is set (no 64-tri cap).
+fn fg_direct_emitters()->bool {
+    return fg_direct_allowed() && gi_word(GI_H_EMITTER_COUNT)>0u;
 }
-fn fg_store_direct_hist(at:u32,n_px:u32,bank:u32,h:FgDirectHist) {
-    let idx=fg_hist_idx(at,n_px,bank);
-    let s=clamp(h.s,vec3<f32>(0.0),vec3<f32>(65000.0));
-    let g=clamp(h.g,vec3<f32>(0.0),vec3<f32>(65000.0));
-    fg_direct_data[idx]=vec2<u32>(pack2x16float(vec2<f32>(s.x,s.y)),pack2x16float(vec2<f32>(s.z,g.x)));
-    fg_direct_data[idx+1u]=vec2<u32>(pack2x16float(vec2<f32>(g.y,g.z)),pack2x16float(vec2<f32>(clamp(h.n,0.0,64.0),clamp(h.pen,-1.0,200.0))));
-}
-
-var<workgroup> fg_wg_direct_on:u32;
-var<workgroup> fg_wg_tile_u:u32;
-var<workgroup> fg_wg_tile_flags:atomic<u32>;
-var<workgroup> fg_wg_probe_votes:atomic<u32>;
-var<workgroup> fg_wg_ref_lane:atomic<u32>;
-var<workgroup> fg_wg_ref_p:vec3<f32>;
-var<workgroup> fg_wg_ref_n:vec3<f32>;
-var<workgroup> fg_wg_dir_rays:atomic<u32>;
-var<workgroup> fg_wg_raw_v:array<f32,32>;
-var<workgroup> fg_wg_raw_p:array<vec3<f32>,32>;
-var<workgroup> fg_wg_raw_n:array<vec3<f32>,32>;
-var<workgroup> fg_wg_pen:array<f32,32>;
-
-// Merged per-pixel guide write + exact analytical unshadowed U + pre-filter temporal reprojection
-// + 8x4 tile-classified adaptive shadow ray trace + workgroup anti-ghosting clamp + temporal blend.
-@compute @workgroup_size(8,4) fn fg_direct_trace(
-    @builtin(workgroup_id) group:vec3<u32>,
-    @builtin(local_invocation_id) local:vec3<u32>,
-    @builtin(local_invocation_index) lane:u32,
-) {
-    if lane==0u {
-        fg_wg_direct_on=u32(fg_direct_emitters());
-        atomicStore(&fg_wg_tile_flags,0u);
-        atomicStore(&fg_wg_probe_votes,0u);
-        atomicStore(&fg_wg_ref_lane,32u);
-        atomicStore(&fg_wg_dir_rays,0u);
-    }
-    if workgroupUniformLoad(&fg_wg_direct_on)==0u {return;}
-
-    let size=textureDimensions(primary_hit);
-    let n_px=size.x*size.y;
-    let id=group.xy*vec2<u32>(8u,4u)+local.xy;
-    let in_bounds=all(id<size);
-    let at=select(0u,id.y*size.x+id.x,in_bounds);
-    let wbank=fg_write_bank();
-    let rbank=fg_read_bank();
-    let s=fg_surface_at(id,size,true);
-    let cur_ph=select(0u,((s.placement*0x9e3779b1u)>>24u)&0xffu,s.placement!=0u);
-    if in_bounds {
-        var dist=0.0;
-        var norm_tag=0u;
-        if s.placement!=0u {
-            let ray=primary_ray(id,size);
-            dist=length(s.world-ray.near);
-            norm_tag=fg_oct_encode(s.normal)|(cur_ph<<24u);
-        }
-        fg_direct_guide[fg_guide_idx(at,n_px,wbank)]=vec2<u32>(bitcast<u32>(dist),norm_tag);
-    }
-
-    let frame=fg_frame();
-    let rnd=fg_rand4(id,frame);
-    let u0=rnd.x;
-    let u1=rnd.y;
-    let u2=rnd.z;
-    let u3=rnd.w;
-
-    // 1) Exact per-pixel analytical unshadowed Lambertian irradiance U = sum(L_e * max(F_e · n_sh, 0))
-    //    using smooth shading normal `s.shading` (no flat-faceted cylinders) and 2-slot stratified
-    //    weighted reservoir selection (`u0`, `fract(u0 + 0.5)`) so multi-spp pixels cover both
-    //    halves of quad/multi-triangle emitters cleanly instead of locking all rays to one triangle.
-    var U=vec3<f32>(0.0);
-    var F_dir_sum=vec3<f32>(0.0);
-    var W=0.0;
-    var chosen_e=0xffffffffu;
-    var chosen_irrad=0.0;
-    var chosen_rad=vec3<f32>(0.0);
-    var chosen_e2=0xffffffffu;
-    var chosen_irrad2=0.0;
-    var chosen_rad2=vec3<f32>(0.0);
-    var u_res=u0;
-    var u_res2=fract(u0+0.5);
-    let n_emit=gi_word(GI_H_EMITTER_COUNT);
-    let base=gi_word(GI_H_EMITTERS);
-    if s.placement!=0u {
-        for(var e=0u;e<n_emit;e+=1u) {
-            let r=base+e*GI_EMITTER_WORDS;
-            let rad=gi_emitter_vec(r+9u);
-            if all(rad<=vec3<f32>(0.0)) {continue;}
-            let a=gi_emitter_vec(r);
-            let e1=gi_emitter_vec(r+3u);
-            let e2=gi_emitter_vec(r+6u);
-            if !fg_emitter_faces(r,a,e1,e2,s.world) {continue;}
-            let sh=gi_emitter_sh(s.world,s.shading,a,a+e1,a+e2);
-            if sh.x<=2.8e-7 {continue;}
-            let f_vec=vec3<f32>(sh.w,sh.y,sh.z)*(1.0/0.488603);
-            let irrad=max(dot(f_vec,s.shading),0.0);
-            if irrad<=1e-7 {continue;}
-            let lum=fg_luminance(rad);
-            let w_e=lum*irrad;
-            U+=rad*irrad;
-            F_dir_sum+=f_vec*lum;
-            W+=w_e;
-            let p=w_e/max(W,1e-30);
-            if u_res<p {
-                chosen_e=e;
-                chosen_irrad=irrad;
-                chosen_rad=rad;
-                u_res=u_res/max(p,1e-7);
-            } else {
-                u_res=(u_res-p)/max(1.0-p,1e-7);
-            }
-            if u_res2<p {
-                chosen_e2=e;
-                chosen_irrad2=irrad;
-                chosen_rad2=rad;
-                u_res2=u_res2/max(p,1e-7);
-            } else {
-                u_res2=(u_res2-p)/max(1.0-p,1e-7);
-            }
-        }
-    }
-    let lit_need=s.placement!=0u && W>1e-7 && fg_luminance(U)*lighting.exposure>=4e-4;
-    if in_bounds {
-        let f_unit=select(s.shading,unit_normal(F_dir_sum),dot(F_dir_sum,F_dir_sum)>1e-12);
-        let u_idx=fg_u_idx(at,n_px);
-        fg_direct_guide[u_idx]=vec2<u32>(bitcast<u32>(U.x),bitcast<u32>(U.y));
-        fg_direct_guide[u_idx+1u]=vec2<u32>(bitcast<u32>(U.z),fg_oct_encode(f_unit)|(select(0u,1u,lit_need)<<24u));
-    }
-
-    // 2) Pre-filter temporal reprojection from previous bank (with exact jittered prev_inv).
-    //    Invalidated whenever the previous frame did not run the direct pass (fg_state[40] != 1u).
-    var hist=FgDirectHist(vec3<f32>(0.0),vec3<f32>(0.0),0.0,-1.0);
-    var re_blur=0.0;
-    let emitter_moved=fg_emitter_moved();
-    let prev_pa=fg_previous_pixel_angle();
-    let world_per_px=select(0.01,prev_pa*max(length(s.world-lighting.eye),0.05),s.placement!=0u);
-    if lit_need && !emitter_moved && fg_state[3]!=0u && fg_state[40u]==1u {
-        let prev_inv=fg_previous_inv();
-        let prev_eye=fg_previous_eye();
-        let prev_wpp=prev_pa*max(length(s.prev_world-prev_eye),0.05);
-        let max_perr=max(2.5*prev_wpp,4.0*s.epsilon);
-        if fg_camera_still() && !s.moved {
-            let gword=fg_direct_guide[fg_guide_idx(at,n_px,rbank)];
-            let t_dist=bitcast<f32>(gword.x);
-            if t_dist>0.0 && (gword.y>>24u)==cur_ph {
-                let t_n=fg_oct_decode(gword.y);
-                let t_p=fg_world_from_inv(id,size,t_dist,prev_inv);
-                let dp=t_p-s.prev_world;
-                let perr=max(abs(dot(s.normal,dp)),abs(dot(t_n,dp)));
-                if dot(t_n,s.normal)>=0.94 && perr<=max_perr {
-                    hist=fg_load_direct_hist(at,n_px,rbank);
-                }
-            }
-        } else {
-            let rp=fg_reproject_pixel(s.prev_world,size);
-            if rp.z>0.0 {
-                let f=rp.xy-vec2<f32>(0.5);
-                let base_p=vec2<i32>(floor(f));
-                let fr=f-floor(f);
-                re_blur=fr.x*(1.0-fr.x)+fr.y*(1.0-fr.y);
-                var w_sum=0.0;
-                var s_sum=vec3<f32>(0.0);
-                var g_sum=vec3<f32>(0.0);
-                var n_sum=0.0;
-                var pen_sum=0.0;
-                var pen_w=0.0;
-                for(var k=0u;k<4u;k+=1u) {
-                    let o=vec2<i32>(i32(k&1u),i32(k>>1u));
-                    let tp=base_p+o;
-                    if any(tp<vec2<i32>(0)) || any(tp>=vec2<i32>(size)) {continue;}
-                    let bw=select(1.0-fr.x,fr.x,o.x!=0)*select(1.0-fr.y,fr.y,o.y!=0);
-                    if bw<=1e-4 {continue;}
-                    let t_at=u32(tp.y)*size.x+u32(tp.x);
-                    let gword=fg_direct_guide[fg_guide_idx(t_at,n_px,rbank)];
-                    let t_dist=bitcast<f32>(gword.x);
-                    if t_dist<=0.0 || (gword.y>>24u)!=cur_ph {continue;}
-                    let t_n=fg_oct_decode(gword.y);
-                    if dot(t_n,s.normal)<0.94 {continue;}
-                    let t_p=fg_world_from_inv(vec2<u32>(tp),size,t_dist,prev_inv);
-                    let dp=t_p-s.prev_world;
-                    let perr=max(abs(dot(s.normal,dp)),abs(dot(t_n,dp)));
-                    if perr>max_perr {continue;}
-                    let htap=fg_load_direct_hist(t_at,n_px,rbank);
-                    if htap.n<=0.0 {continue;}
-                    w_sum+=bw;
-                    s_sum+=htap.s*bw;
-                    g_sum+=htap.g*bw;
-                    n_sum+=htap.n*bw;
-                    if htap.pen>=0.0 {pen_sum+=htap.pen*bw;pen_w+=bw;}
-                }
-                if w_sum>=0.25 {
-                    let inv_w=1.0/w_sum;
-                    hist.s=s_sum*inv_w;
-                    hist.g=g_sum*inv_w;
-                    hist.n=n_sum*inv_w;
-                    hist.pen=select(-1.0,pen_sum/max(pen_w,1e-6),pen_w>1e-4);
-                }
-            }
-        }
-    }
-
-    // 3) 8x4 tile unanimity classifier: warm planar interiors with unanimous lit/dark history
-    //    trace only 4 rotating stratified probe rays (8x fewer rays); any disagreement, penumbra,
-    //    disocclusion, or edge traces full 1x1 pixels cleanly.
-    if lit_need { atomicMin(&fg_wg_ref_lane,lane); }
-    workgroupBarrier();
-    let ref_lane=atomicLoad(&fg_wg_ref_lane);
-    if lane==ref_lane {
-        fg_wg_ref_p=s.world;
-        fg_wg_ref_n=s.normal;
-    }
-    workgroupBarrier();
-    if lit_need {
-        atomicOr(&fg_wg_tile_flags,1u);
-        let h_r=select(vec3<f32>(0.5),hist.s/max(hist.g,vec3<f32>(1e-5)),hist.n>0.0 && any(hist.g>vec3<f32>(1e-5)));
-        let h_y=fg_luminance(h_r);
-        let warm_lit=hist.n>=6.0 && h_y>=0.995 && hist.pen<0.0;
-        let warm_dark=hist.n>=6.0 && h_y<=0.005;
-        if !warm_lit { atomicOr(&fg_wg_tile_flags,2u); }
-        if !warm_dark { atomicOr(&fg_wg_tile_flags,4u); }
-        let d_ref=s.world-fg_wg_ref_p;
-        let p_ref=max(abs(dot(s.normal,d_ref)),abs(dot(fg_wg_ref_n,d_ref)));
-        if s.moved || dot(s.normal,fg_wg_ref_n)<0.97 || p_ref>3.0*world_per_px {
-            atomicOr(&fg_wg_tile_flags,8u);
-        }
-        if emitter_moved {
-            atomicOr(&fg_wg_tile_flags,16u);
-        }
-    }
-    workgroupBarrier();
-    let tflags=atomicLoad(&fg_wg_tile_flags);
-    let can_probe=(tflags&1u)!=0u && (tflags&24u)==0u && ((tflags&2u)==0u || (tflags&4u)==0u);
-    let expected_lit=(tflags&2u)==0u;
-
-    // 4) Adaptive shadow ray tracing (returning blocker distance t_hit for penumbra width).
-    let probe_slot=(frame+group.x*3u+group.y*5u)&7u;
-    let is_probe=((local.x&3u)==(probe_slot&3u)) && ((local.y&1u)==(probe_slot>>2u));
-    var s_raw=vec3<f32>(0.0);
-    var g_raw=vec3<f32>(0.0);
-    var pen_raw=-1.0;
-    var traced_spp=0u;
-    let origin=fma(s.normal,vec3<f32>(s.epsilon),s.world);
-
-    // Phase A: unanimous tile 4-probe verification (bit 1 = traced, bit 0 = disagreed).
-    if can_probe && lit_need && is_probe && chosen_e!=0xffffffffu {
-        let r=base+chosen_e*GI_EMITTER_WORDS;
-        let a=gi_emitter_vec(r);
-        let e1=gi_emitter_vec(r+3u);
-        let e2=gi_emitter_vec(r+6u);
-        let cs=fg_sample_clipped_tri(s.world,s.shading,a,e1,e2,vec3<f32>(u1,u2,u3));
-        if cs.area>0.0 {
-            let to=cs.pos-origin;
-            let dist=length(to);
-            let tmax=dist-max(s.epsilon*4.0,2e-3);
-            let d=to/max(dist,1e-6);
-            var blocked=dot(d,s.normal)<=0.0;
-            var t_hit=-1.0;
-            if !blocked && tmax>s.epsilon {
-                atomicAdd(&fg_wg_dir_rays,1u);
-                t_hit=rl_shadow_hit_t(origin,d,s.epsilon,tmax);
-                blocked=t_hit>=0.0;
-            }
-            let cos_r=max(dot(d,s.shading),0.0);
-            let cos_e=abs(dot(unit_normal(cross(e1,e2)),d));
-            let g_fac=cos_r*cos_e/max(dist*dist,1e-8);
-            let rho=clamp(cs.area*g_fac/max(chosen_irrad,1e-8),0.0,8.0);
-            let chi=chosen_rad*(W/max(fg_luminance(chosen_rad),1e-8))/max(U,vec3<f32>(1e-8));
-            let gw=max(rho*chi,vec3<f32>(1e-5));
-            g_raw+=gw;
-            if !blocked { s_raw+=gw; }
-            else if t_hit>=0.0 {
-                let diam=max(length(e1),max(length(e2),length(e2-e1)));
-                pen_raw=diam*t_hit/max(dist-t_hit,0.05);
-            }
-            traced_spp=1u;
-            atomicOr(&fg_wg_probe_votes,2u);
-            if blocked==expected_lit { atomicOr(&fg_wg_probe_votes,1u); }
-        }
-    }
-    workgroupBarrier();
-    if lane==0u { fg_wg_tile_u=u32(can_probe && atomicLoad(&fg_wg_probe_votes)==2u); }
-    let tile_unanimous=workgroupUniformLoad(&fg_wg_tile_u)!=0u;
-
-    // Phase B: full 1x1 tracing for penumbra/edge/disoccluded tiles (or tiles whose probe disagreed).
-    // Two-stage cold early-out (moving emitters only): trace sample k=0 across the 8x4 workgroup
-    // first; if all 32/32 participating lanes on a planar tile unanimously agree (all lit or all
-    // blocked across stratified emitter strata), skip redundant k=1..3 rays while partial, edge,
-    // and penumbra tiles still run the full 4-spp budget.
-    if !tile_unanimous {
-        if can_probe && lit_need && chosen_e!=0xffffffffu { hist.n=min(hist.n,1.0); }
-        let active_b=lit_need && chosen_e!=0xffffffffu && traced_spp==0u;
-        let moving_soft=!fg_camera_still() && (hist.n<6.0 || (hist.pen>=0.25 && hist.n<12.0));
-        let cut_settle=fg_camera_still() && fg_direct_step16() && !emitter_moved && hist.n<5.0;
-        let spp=select(
-            select(select(select(1u,2u,moving_soft),2u,hist.n<4.0),4u,(hist.n<1.0 && !emitter_moved) || cut_settle),
-            select(select(select(1u,2u,moving_soft),3u,hist.n<4.0),4u,hist.n<1.0 || cut_settle),
-            !FG_NON_RT,
-        );
-        let k_off=array<vec3<f32>,4>(
-            vec3<f32>(0.0,0.0,0.0),
-            vec3<f32>(0.25,0.75,0.25),
-            vec3<f32>(0.5,0.5,0.5),
-            vec3<f32>(0.75,0.25,0.75),
-        );
-        if active_b {
-            let r=base+chosen_e*GI_EMITTER_WORDS;
-            let a=gi_emitter_vec(r);
-            let e1=gi_emitter_vec(r+3u);
-            let e2=gi_emitter_vec(r+6u);
-            let tri_n=unit_normal(cross(e1,e2));
-            let diam=max(length(e1),max(length(e2),length(e2-e1)));
-            let chi=chosen_rad*(W/max(fg_luminance(chosen_rad),1e-8))/max(U,vec3<f32>(1e-8));
-            let cs=fg_sample_clipped_tri(s.world,s.shading,a,e1,e2,vec3<f32>(u1,u2,u3));
-            if cs.area>0.0 {
-                let to=cs.pos-origin;
-                let dist=length(to);
-                let tmax=dist-max(s.epsilon*4.0,2e-3);
-                let d=to/max(dist,1e-6);
-                var blocked=dot(d,s.normal)<=0.0;
-                var t_hit=-1.0;
-                if !blocked && tmax>s.epsilon {
-                    atomicAdd(&fg_wg_dir_rays,1u);
-                    t_hit=rl_shadow_hit_t(origin,d,s.epsilon,tmax);
-                    blocked=t_hit>=0.0;
-                }
-                let cos_r=max(dot(d,s.shading),0.0);
-                let cos_e=abs(dot(tri_n,d));
-                let g_fac=cos_r*cos_e/max(dist*dist,1e-8);
-                let rho=clamp(cs.area*g_fac/max(chosen_irrad,1e-8),0.0,8.0);
-                let gw=max(rho*chi,vec3<f32>(1e-5));
-                g_raw+=gw;
-                if !blocked { s_raw+=gw; }
-                else if t_hit>=0.0 {
-                    let wp=diam*t_hit/max(dist-t_hit,0.05);
-                    pen_raw=select(min(pen_raw,wp),wp,pen_raw<0.0);
-                }
-                traced_spp+=1u;
-                atomicOr(&fg_wg_probe_votes,select(4u,8u,blocked));
-                atomicAdd(&fg_wg_probe_votes,16u);
-            }
-        }
-        workgroupBarrier();
-        let k0_raw=atomicLoad(&fg_wg_probe_votes);
-        let k0_votes=k0_raw&12u;
-        let k0_unanimous=(tflags&8u)==0u && (k0_raw>>4u)==32u && (k0_votes==4u || k0_votes==8u);
-        let skip_rest=k0_unanimous && emitter_moved;
-        if active_b && !skip_rest {
-            for(var k=1u;k<spp;k+=1u) {
-                let use2=(k&1u)!=0u && chosen_e2!=0xffffffffu;
-                let e_idx=select(chosen_e,chosen_e2,use2);
-                let e_irrad=select(chosen_irrad,chosen_irrad2,use2);
-                let e_rad=select(chosen_rad,chosen_rad2,use2);
-                let r=base+e_idx*GI_EMITTER_WORDS;
-                let a=gi_emitter_vec(r);
-                let e1=gi_emitter_vec(r+3u);
-                let e2=gi_emitter_vec(r+6u);
-                let tri_n=unit_normal(cross(e1,e2));
-                let diam=max(length(e1),max(length(e2),length(e2-e1)));
-                let chi=e_rad*(W/max(fg_luminance(e_rad),1e-8))/max(U,vec3<f32>(1e-8));
-                let uu=fract(vec3<f32>(u1,u2,u3)+k_off[k]);
-                let cs=fg_sample_clipped_tri(s.world,s.shading,a,e1,e2,uu);
-                if cs.area<=0.0 {continue;}
-                let to=cs.pos-origin;
-                let dist=length(to);
-                let tmax=dist-max(s.epsilon*4.0,2e-3);
-                let d=to/max(dist,1e-6);
-                var blocked=dot(d,s.normal)<=0.0;
-                var t_hit=-1.0;
-                if !blocked && tmax>s.epsilon {
-                    atomicAdd(&fg_wg_dir_rays,1u);
-                    t_hit=rl_shadow_hit_t(origin,d,s.epsilon,tmax);
-                    blocked=t_hit>=0.0;
-                }
-                let cos_r=max(dot(d,s.shading),0.0);
-                let cos_e=abs(dot(tri_n,d));
-                let g_fac=cos_r*cos_e/max(dist*dist,1e-8);
-                let rho=clamp(cs.area*g_fac/max(e_irrad,1e-8),0.0,8.0);
-                let gw=max(rho*chi,vec3<f32>(1e-5));
-                g_raw+=gw;
-                if !blocked { s_raw+=gw; }
-                else if t_hit>=0.0 {
-                    let wp=diam*t_hit/max(dist-t_hit,0.05);
-                    pen_raw=select(min(pen_raw,wp),wp,pen_raw<0.0);
-                }
-                traced_spp+=1u;
-            }
-        }
-        if active_b && traced_spp>0u {
-            let inv_spp=1.0/f32(traced_spp);
-            s_raw*=inv_spp;
-            g_raw*=inv_spp;
-        }
-    }
-
-    // 5) Workgroup-local same-plane anti-ghosting moment clamp & 3x3 penumbra dilation (zero race!).
-    fg_wg_raw_v[lane]=select(-1.0,fg_luminance(s_raw/max(g_raw,vec3<f32>(1e-5))),traced_spp>0u);
-    fg_wg_raw_p[lane]=s.world;
-    fg_wg_raw_n[lane]=s.normal;
-    fg_wg_pen[lane]=select(pen_raw,hist.pen,pen_raw<0.0);
-    workgroupBarrier();
-
-    if lane==0u {
-        let dr=atomicLoad(&fg_wg_dir_rays);
-        if dr>0u { atomicAdd(&fg_requests[3u],dr); }
-    }
-
-    if !in_bounds {return;}
-    if !lit_need {
-        fg_store_direct_hist(at,n_px,wbank,FgDirectHist(vec3<f32>(0.0),vec3<f32>(0.0),0.0,-1.0));
-        return;
-    }
-    let max_direct_n=select(24.0,64.0,fg_camera_still() && !s.moved);
-    if tile_unanimous {
-        let uv=select(0.0,1.0,expected_lit);
-        fg_store_direct_hist(at,n_px,wbank,FgDirectHist(vec3<f32>(uv),vec3<f32>(1.0),min(hist.n+1.0,max_direct_n),-1.0));
-        return;
-    }
-
-    // Dilation of blocker penumbra width into adjacent lit pixels within the 8x4 tile,
-    // plus same-plane local raw visibility mean R_s for anti-ghosting on moving casters.
-    var sum_v=0.0;
-    var cnt_v=0.0;
-    var dil_pen=fg_wg_pen[lane];
-    let lx=i32(local.x);let ly=i32(local.y);
-    for(var dy=-1;dy<=1;dy+=1) {
-        let ny=ly+dy;
-        if ny<0 || ny>=4 {continue;}
-        for(var dx=-2;dx<=2;dx+=1) {
-            let nx=lx+dx;
-            if nx<0 || nx>=8 {continue;}
-            let j=u32(ny*8+nx);
-            let jn=fg_wg_raw_n[j];
-            if dot(jn,s.normal)<0.94 {continue;}
-            let dp=fg_wg_raw_p[j]-s.world;
-            if max(abs(dot(s.normal,dp)),abs(dot(jn,dp)))>max(2.5*world_per_px,4.0*s.epsilon) {continue;}
-            let jv=fg_wg_raw_v[j];
-            if jv>=0.0 { sum_v+=jv; cnt_v+=1.0; }
-            let jp=fg_wg_pen[j];
-            if jp>=0.0 && abs(dx)<=1 {
-                dil_pen=select(min(dil_pen,jp),jp,dil_pen<0.0);
-            }
-        }
-    }
-
-    // Temporal blend (non-feedback: reads and writes unblurred H_buf).
-    var out_h=hist;
-    if traced_spp>0u {
-        if emitter_moved { hist.n=0.0; }
-        if s.moved { hist.n=min(hist.n,2.0); }
-        let pen_use=select(dil_pen,pen_raw,pen_raw>=0.0);
-        let pen_px=select(8.0,clamp(pen_use/max(world_per_px,1e-5),0.5,32.0),pen_use>=0.0);
-        // Penumbra-scaled blur budget: sharp contact shadows keep ~2-4 frames in motion
-        // (zero smear), while wide soft penumbrae and unshadowed lit interiors keep up to 24 frames.
-        let n_cap=select(24.0,clamp(1.0+(0.35+0.35*pen_px*pen_px)/max(re_blur,1e-4),1.0,24.0),re_blur>1e-5 && !fg_camera_still());
-        hist.n=min(hist.n,n_cap);
-        // Anti-ghosting moment clamp against same-plane raw visibility R_s.
-        if hist.n>0.0 && cnt_v>=6.0 {
-            let r_s=sum_v/cnt_v;
-            let sig=sqrt(clamp(r_s,0.0,1.0)*(1.0-clamp(r_s,0.0,1.0))/cnt_v+1.0/(cnt_v*cnt_v));
-            let h_r=fg_luminance(hist.s/max(hist.g,vec3<f32>(1e-5)));
-            let k_clamp=select(3.5,4.5,fg_camera_still() && !s.moved);
-            let clamped=clamp(h_r,max(r_s-k_clamp*sig,0.0),min(r_s+k_clamp*sig,1.0));
-            if abs(h_r-clamped)>select(0.10,0.35,fg_camera_still() && !s.moved) {
-                let scale=select(0.0,clamped/max(h_r,1e-5),h_r>1e-5);
-                hist.s=select(hist.g*clamped,hist.s*scale,h_r>1e-5);
-                hist.n=min(hist.n,2.0);
-            }
-        }
-        let next_n=min(hist.n+f32(traced_spp),max_direct_n);
-        let alpha=f32(traced_spp)/max(next_n,1.0);
-        out_h.s=select(s_raw,mix(hist.s,s_raw,alpha),hist.n>0.0);
-        out_h.g=select(g_raw,mix(hist.g,g_raw,alpha),hist.n>0.0);
-        out_h.n=next_n;
-        if pen_raw>=0.0 {
-            out_h.pen=select(pen_raw,mix(hist.pen,pen_raw,max(alpha,0.25)),hist.pen>=0.0);
-        } else if hist.pen>=0.0 {
-            out_h.pen=hist.pen;
-        } else {
-            out_h.pen=dil_pen;
-        }
-    } else if out_h.pen<0.0 {
-        out_h.pen=dil_pen;
-    }
-    fg_store_direct_hist(at,n_px,wbank,out_h);
-}
-
-// Blocker-distance & variance-guided plane-aware à-trous spatial denoiser on ratio R = S / G.
-fn fg_load_atrous_tap(idx:u32)->vec4<f32> {
-    let w=fg_direct_data[idx];
-    let a=unpack2x16float(w.x);
-    let b=unpack2x16float(w.y);
-    return vec4<f32>(a.x,a.y,b.x,b.y);
-}
-fn fg_store_atrous_tap(idx:u32,rv:vec4<f32>) {
-    fg_direct_data[idx]=vec2<u32>(pack2x16float(vec2<f32>(rv.x,rv.y)),pack2x16float(vec2<f32>(rv.z,rv.w)));
-}
-
-fn fg_load_gi_prepared(at:u32) {
-    let a=gi_prepared[at].r0;let b=gi_prepared[at].r1;let c=gi_prepared[at].r2;
-    let scales=bitcast<vec2<f32>>(a.xy);
-    let ss=max(scales.x,0.0);
-    let bs=max(scales.y,0.0);
-    gi_rx_sky[0u]=vec3<f32>(unpack4x8snorm(a.z).x,unpack4x8snorm(a.z).y,unpack4x8snorm(a.z).z)*ss;
-    gi_rx_sky[1u]=vec3<f32>(unpack4x8snorm(a.z).w,unpack4x8snorm(a.w).x,unpack4x8snorm(a.w).y)*ss;
-    gi_rx_sky[2u]=vec3<f32>(unpack4x8snorm(a.w).z,unpack4x8snorm(a.w).w,unpack4x8snorm(b.x).x)*ss;
-    gi_rx_sky[3u]=vec3<f32>(unpack4x8snorm(b.x).y,unpack4x8snorm(b.x).z,unpack4x8snorm(b.x).w)*ss;
-    gi_rx_sky[4u]=vec3<f32>(unpack4x8snorm(b.y).x,unpack4x8snorm(b.y).y,unpack4x8snorm(b.y).z)*ss;
-    gi_rx_sky[5u]=vec3<f32>(unpack4x8snorm(b.y).w,unpack4x8snorm(b.z).x,unpack4x8snorm(b.z).y)*ss;
-    gi_rx_sky[6u]=vec3<f32>(unpack4x8snorm(b.z).z,unpack4x8snorm(b.z).w,unpack4x8snorm(b.w).x)*ss;
-    gi_rx_sky[7u]=vec3<f32>(unpack4x8snorm(b.w).y,unpack4x8snorm(b.w).z,unpack4x8snorm(b.w).w)*ss;
-    gi_rx_sky[8u]=vec3<f32>(unpack4x8snorm(c.x).x,unpack4x8snorm(c.x).y,unpack4x8snorm(c.x).z)*ss;
-    gi_rx_bounce[0u]=vec3<f32>(unpack4x8snorm(c.x).w,unpack4x8snorm(c.y).x,unpack4x8snorm(c.y).y)*bs;
-    gi_rx_bounce[1u]=vec3<f32>(unpack4x8snorm(c.y).z,unpack4x8snorm(c.y).w,unpack4x8snorm(c.z).x)*bs;
-    gi_rx_bounce[2u]=vec3<f32>(unpack4x8snorm(c.z).y,unpack4x8snorm(c.z).z,unpack4x8snorm(c.z).w)*bs;
-    gi_rx_bounce[3u]=vec3<f32>(unpack4x8snorm(c.w).x,unpack4x8snorm(c.w).y,unpack4x8snorm(c.w).z)*bs;
-}
-
-fn fg_direct_add_to_gi_prepared(id:vec2<u32>,size:vec2<u32>,at:u32,n_px:u32,r_final:vec3<f32>,u_flag:u32) {
-    let u_idx=fg_u_idx(at,n_px);
-    let u0=fg_direct_guide[u_idx];
-    let u1=fg_direct_guide[u_idx+1u];
-    let U=vec3<f32>(bitcast<f32>(u0.x),bitcast<f32>(u0.y),bitcast<f32>(u1.x));
-    if !any(U>vec3<f32>(0.0)) {return;}
-    let s=fg_surface(id,size);
-    if s.placement==0u {return;}
-    let R=select(vec3<f32>(1.0),r_final,u_flag!=0u);
-    let E_dir=max(U*R,vec3<f32>(0.0));
-    let f_unit=fg_oct_decode(u1.y);
-    let dir_l1=mix(s.shading,f_unit,clamp(dot(f_unit,s.shading)*2.0,0.0,1.0));
-    let f_eff=dir_l1/max(dot(dir_l1,s.shading),0.5);
-    fg_load_gi_prepared(at);
-    gi_rx_bounce[0u]+=E_dir*0.56418958;
-    gi_rx_bounce[1u]+=E_dir*(0.48860251*f_eff.y);
-    gi_rx_bounce[2u]+=E_dir*(0.48860251*f_eff.z);
-    gi_rx_bounce[3u]+=E_dir*(0.48860251*f_eff.x);
-    gi_rx_valid=true;
-    gi_rx_absolute=true;
-    gi_rx_normal=s.shading;
-    let dh=fg_hash(at^(fg_frame()*0x27d4eb2fu));
-    let d=((f32(dh&255u)+f32((dh>>8u)&255u))*(1.0/510.0)-0.5)*(1.0/127.0);
-    gi_rx_store_with_dither(at,d);
-}
-
-fn fg_direct_atrous_pass(id:vec2<u32>,step:i32,pass_idx:u32) {
-    if !fg_direct_emitters() {return;}
-    let size=textureDimensions(primary_hit);
-    if any(id>=size) {return;}
-    let n_px=size.x*size.y;
-    let at=id.y*size.x+id.x;
-    let wbank=fg_write_bank();
-    let dst_idx=select(fg_pong_idx(at,n_px),fg_ping_idx(at,n_px),(pass_idx&1u)==0u);
-    let is_final=(pass_idx==3u && !fg_direct_step16()) || pass_idx==4u;
-    if is_final && all(id==vec2<u32>(0u)) { fg_state[40u]=1u; }
-    let g_c=fg_direct_guide[fg_guide_idx(at,n_px,wbank)];
-    let dist_c=bitcast<f32>(g_c.x);
-    let u_flag=fg_direct_guide[fg_u_idx(at,n_px)+1u].y>>24u;
-    if dist_c<=0.0 || u_flag==0u {
-        fg_store_atrous_tap(dst_idx,vec4<f32>(0.0));
-        if is_final && dist_c>0.0 {
-            fg_direct_add_to_gi_prepared(id,size,at,n_px,vec3<f32>(1.0),u_flag);
-        }
-        return;
-    }
-    let h_c=fg_load_direct_hist(at,n_px,wbank);
-    var r_c=vec3<f32>(0.0);
-    var var_c=0.0;
-    if pass_idx==0u {
-        r_c=select(vec3<f32>(0.0),clamp(h_c.s/max(h_c.g,vec3<f32>(1e-6)),vec3<f32>(0.0),vec3<f32>(4.0)),any(h_c.s>vec3<f32>(0.0)) && any(h_c.g>vec3<f32>(1e-6)));
-    } else {
-        let src_idx=select(fg_pong_idx(at,n_px),fg_ping_idx(at,n_px),(pass_idx&1u)==1u);
-        let rv=fg_load_atrous_tap(src_idx);
-        r_c=rv.xyz;
-        var_c=rv.w;
-    }
-    let n_c=fg_oct_decode(g_c.y);
-    let p_c=fg_world_at(id,size,dist_c);
-    let world_per_px=fg_previous_pixel_angle()*max(length(p_c-lighting.eye),0.05);
-    let pen_c=h_c.pen;
-
-    let hist_t=smoothstep(3.0,18.0,h_c.n);
-    let cold_cut=fg_direct_step16() && h_c.n<=8.5 && (fg_camera_still() || fg_state[3]==0u);
-    // Fast path for warm zero-variance unanimous pixels (lit or dark), sharp contact shadows
-    // (whose narrow penumbra stops wide steps), and step-16 wide-penumbra guard.
-    if pass_idx>0u {
-        let y_c=fg_luminance(r_c);
-        if var_c<1e-5 && h_c.n>=8.0 && (y_c<=1e-4 || y_c>=0.9995) {
-            fg_store_atrous_tap(dst_idx,vec4<f32>(r_c,var_c));
-            if is_final { fg_direct_add_to_gi_prepared(id,size,at,n_px,r_c,u_flag); }
-            return;
-        }
-        if pass_idx==4u && (h_c.n>=10.0 || (!cold_cut && var_c<0.01)) {
-            let pen_px_16=select(select(0.0,20.0,y_c>0.005 && y_c<0.995 && h_c.n<16.0),clamp(pen_c/max(world_per_px,1e-5),0.5,48.0),pen_c>=0.0);
-            if pen_px_16<12.0 || (pen_px_16<16.0 && h_c.n>=28.0) {
-                fg_store_atrous_tap(dst_idx,vec4<f32>(r_c,var_c));
-                if is_final { fg_direct_add_to_gi_prepared(id,size,at,n_px,r_c,u_flag); }
-                return;
-            }
-        }
-        // Only apply narrow-penumbra early-out once history is warm (h_c.n >= 10), so cold cut and
-        // moving-emitter frames filter hit and missed neighbors uniformly without dark speckling.
-        if pen_c>=0.0 && h_c.n>=10.0 {
-            let pen_px=clamp(pen_c/max(world_per_px,1e-5),0.5,48.0);
-            let pen_scale=mix(1.4,0.72,hist_t);
-            if f32(step)>pen_px*pen_scale {
-                fg_store_atrous_tap(dst_idx,vec4<f32>(r_c,var_c));
-                if is_final { fg_direct_add_to_gi_prepared(id,size,at,n_px,r_c,u_flag); }
-                return;
-            }
-        }
-    }
-
-    let plane_tol=max(2.5*world_per_px*clamp(f32(step)*0.5,1.0,4.0),2e-3);
-    // Pass 0: compute same-plane 3x3 spatial variance + Bernoulli variance floor for cold whip-pan
-    // strips (where binary samples can have zero 3x3 variance in penumbra tails) and gather min penumbra.
-    var pen_eff=pen_c;
-    if pass_idx==0u {
-        var m1=0.0;
-        var m2=0.0;
-        var mn=0.0;
-        for(var dy=-1;dy<=1;dy+=1) {
-            for(var dx=-1;dx<=1;dx+=1) {
-                let q=vec2<i32>(id)+vec2<i32>(dx,dy);
-                if any(q<vec2<i32>(0)) || any(q>=vec2<i32>(size)) {continue;}
-                let q_at=u32(q.y)*size.x+u32(q.x);
-                let g_q=fg_direct_guide[fg_guide_idx(q_at,n_px,wbank)];
-                let d_q=bitcast<f32>(g_q.x);
-                if d_q<=0.0 {continue;}
-                let n_q=fg_oct_decode(g_q.y);
-                if dot(n_c,n_q)<0.94 {continue;}
-                let dp=fg_world_at(vec2<u32>(q),size,d_q)-p_c;
-                if max(abs(dot(n_c,dp)),abs(dot(n_q,dp)))>plane_tol {continue;}
-                let h_q=fg_load_direct_hist(q_at,n_px,wbank);
-                let r_q=select(vec3<f32>(0.0),clamp(h_q.s/max(h_q.g,vec3<f32>(1e-6)),vec3<f32>(0.0),vec3<f32>(4.0)),any(h_q.s>vec3<f32>(0.0)) && any(h_q.g>vec3<f32>(1e-6)));
-                let y_q=clamp(fg_luminance(r_q),0.0,1.0);
-                m1+=y_q;m2+=y_q*y_q;mn+=1.0;
-                if h_q.pen>=0.0 { pen_eff=select(min(pen_eff,h_q.pen),h_q.pen,pen_eff<0.0); }
-            }
-        }
-        let mean_y=m1/max(mn,1.0);
-        let sp_var=max(m2/max(mn,1.0)-mean_y*mean_y,0.0);
-        let bern=mean_y*(1.0-mean_y);
-        // Zero variance when 3x3 is completely unanimous (m1==0 or m1==mn -> exact 0 or 1),
-        // except a Laplace floor on cold cuts (0.15/n^2) and a tighter floor on moving-emitter
-        // 1-frame penumbrae (0.08/max(n^2,16): dissolves 0/4 dark stipple clusters into penumbra
-        // without bleeding across 0->1 shadow edges).
-        let cut_floor=select(0.0,0.15/max(h_c.n*h_c.n,1.0),cold_cut && (pen_eff>10.0*world_per_px || (h_c.n<=4.5 && pen_eff>3.0*world_per_px)));
-        let move_floor=select(0.0,0.08/max(h_c.n*h_c.n,16.0),fg_emitter_moved() && h_c.n<=4.5 && pen_eff>4.0*world_per_px);
-        let cold_floor=max(cut_floor,move_floor);
-        var_c=max(select(0.0,max(sp_var,bern/max(h_c.n,1.0)),bern>1e-4 || sp_var>1e-5),cold_floor);
-        if var_c<1e-5 && h_c.n>=8.0 {
-            fg_store_atrous_tap(dst_idx,vec4<f32>(r_c,0.0));
-            return;
-        }
-    }
-
-    let y_c=fg_luminance(r_c);
-    // On passes 1..4, outer-penumbra pixels that never directly hit a blocker (`pen_c < 0`)
-    // inherit the physical blocker penumbra width from their 4 same-plane cardinal neighbors at
-    // `step` so wide grazing penumbrae (>60 px) stay smooth while sharp contact shadows stay crisp.
-    if pass_idx>0u && pen_eff<0.0 && y_c>0.005 && y_c<0.995 && h_c.n<16.0 {
-        let card=array<vec2<i32>,4>(vec2<i32>(step,0),vec2<i32>(-step,0),vec2<i32>(0,step),vec2<i32>(0,-step));
-        for(var ci=0u;ci<4u;ci+=1u) {
-            let q=vec2<i32>(id)+card[ci];
-            if any(q<vec2<i32>(0)) || any(q>=vec2<i32>(size)) {continue;}
-            let q_at=u32(q.y)*size.x+u32(q.x);
-            let g_q=fg_direct_guide[fg_guide_idx(q_at,n_px,wbank)];
-            let d_q=bitcast<f32>(g_q.x);
-            if d_q<=0.0 {continue;}
-            let n_q=fg_oct_decode(g_q.y);
-            if dot(n_c,n_q)<0.94 {continue;}
-            let dp=fg_world_at(vec2<u32>(q),size,d_q)-p_c;
-            if max(abs(dot(n_c,dp)),abs(dot(n_q,dp)))>plane_tol {continue;}
-            let qp=fg_load_direct_hist(q_at,n_px,wbank).pen;
-            if qp>=0.0 { pen_eff=select(min(pen_eff,qp),qp,pen_eff<0.0); }
-        }
-    }
-    // Keep unclamped screen-space penumbra width so crisp contact shadows (~5-20 px) and medium
-    // pillar shadows (~25 px) stay sharp while ultra-wide far-blocker penumbrae (>60 px across
-    // grazing walls) expand step stride by 1.5x (1,3,6,12,24) under young/whip-pan history to
-    // dissolve 16-32 px clouds cleanly without washing out medium or contact shadow edges.
-    let pen_px_raw=select(select(0.0,24.0,y_c>0.005 && y_c<0.995 && h_c.n<16.0),pen_eff/max(world_per_px,1e-5),pen_eff>=0.0);
-    let soft_pen=smoothstep(8.0,24.0,pen_px_raw);
-    let ultra_scale=select(select(0.0,0.30,fg_state[3]==0u || (fg_direct_step16() && h_c.n<=8.5 && !fg_emitter_moved())),1.0,!fg_camera_still() && fg_state[3]!=0u && !fg_emitter_moved());
-    let ultra_soft=ultra_scale*smoothstep(60.0,140.0,pen_px_raw);
-    let step_eff=select(step,step+(step>>1u),step>=2 && ultra_soft>0.5 && h_c.n<16.0);
-    let k_base=mix(mix(mix(4.0,2.2,hist_t),mix(8.0,5.0,hist_t),soft_pen),mix(24.0,14.0,hist_t),ultra_soft);
-    let k_sig=max(k_base,select(0.0,6.5,pass_idx==1u && h_c.n<3.0));
-    let sigma_y=max(k_sig*sqrt(max(var_c,0.0))+mix(0.06,mix(0.02,0.035,soft_pen),hist_t)+0.05*ultra_soft*(1.0-hist_t),1e-4);
-    let cold_prefilter=pass_idx==0u && (h_c.n<8.0 || (fg_direct_step16() && h_c.n<=8.5));
-    let max_world_r=select(1e9,mix(1.8,1.0,hist_t)*pen_eff+2.5*world_per_px,pen_eff>=0.0);
-    var sum_r=r_c;
-    var sum_v=var_c;
-    var sum_w=1.0;
-    let kw=array<f32,3>(0.25,0.5,0.25);
-    for(var dy=-1;dy<=1;dy+=1) {
-        for(var dx=-1;dx<=1;dx+=1) {
-            if dx==0 && dy==0 {continue;}
-            let q=vec2<i32>(id)+vec2<i32>(dx*step_eff,dy*step_eff);
-            if any(q<vec2<i32>(0)) || any(q>=vec2<i32>(size)) {continue;}
-            // Midpoint plane continuity check at step >= 4 stops bleeding across stairs/pillars/cover.
-            if step_eff>=4 {
-                let mid=vec2<i32>(id)+vec2<i32>(dx*(step_eff/2),dy*(step_eff/2));
-                let m_at=u32(mid.y)*size.x+u32(mid.x);
-                let g_m=fg_direct_guide[fg_guide_idx(m_at,n_px,wbank)];
-                let d_m=bitcast<f32>(g_m.x);
-                if d_m<=0.0 {continue;}
-                let n_m=fg_oct_decode(g_m.y);
-                if dot(n_c,n_m)<0.94 {continue;}
-                let dm=fg_world_at(vec2<u32>(mid),size,d_m)-p_c;
-                if max(abs(dot(n_c,dm)),abs(dot(n_m,dm)))>plane_tol {continue;}
-            }
-            let q_at=u32(q.y)*size.x+u32(q.x);
-            let g_q=fg_direct_guide[fg_guide_idx(q_at,n_px,wbank)];
-            let d_q=bitcast<f32>(g_q.x);
-            if d_q<=0.0 {continue;}
-            let n_q=fg_oct_decode(g_q.y);
-            let nd=dot(n_c,n_q);
-            if nd<0.94 {continue;}
-            let dp=fg_world_at(vec2<u32>(q),size,d_q)-p_c;
-            if max(abs(dot(n_c,dp)),abs(dot(n_q,dp)))>plane_tol {continue;}
-            if pen_eff>=0.0 && fg_aniso_dist(dp,n_c,p_c,1.0,0.12)>max_world_r {continue;}
-            var r_q=vec3<f32>(0.0);
-            var v_q=var_c;
-            if pass_idx==0u {
-                let h_q=fg_load_direct_hist(q_at,n_px,wbank);
-                r_q=select(vec3<f32>(0.0),clamp(h_q.s/max(h_q.g,vec3<f32>(1e-6)),vec3<f32>(0.0),vec3<f32>(4.0)),any(h_q.s>vec3<f32>(0.0)) && any(h_q.g>vec3<f32>(1e-6)));
-                let yq=clamp(fg_luminance(r_q),0.0,1.0);
-                // Gentle Laplace floor ONLY on cold cut pixels so binary 0/1 taps
-                // don't collapse variance to zero, while leaving still/whip-pan edges intact.
-                let v_base=yq*(1.0-yq);
-                let v_num=select(v_base,max(v_base,0.15/max(h_q.n,1.0)),cold_cut && var_c>1e-5);
-                v_q=v_num/max(h_q.n,1.0);
-            } else {
-                let src_idx=select(fg_pong_idx(q_at,n_px),fg_ping_idx(q_at,n_px),(pass_idx&1u)==1u);
-                let rv=fg_load_atrous_tap(src_idx);
-                r_q=rv.xyz;
-                v_q=rv.w;
-            }
-            let n2=nd*nd;let n4=n2*n2;let n8=n4*n4;let n16=n8*n8;
-            let nw=n16*n16;
-            let dy_l=abs(fg_luminance(r_q)-y_c);
-            let lw=select(exp(-dy_l/sigma_y),1.0,cold_prefilter);
-            let k_w=(kw[dx+1]*kw[dy+1])*4.0;
-            let w=k_w*nw*lw;
-            sum_r+=r_q*w;
-            sum_v+=v_q*w*w;
-            sum_w+=w;
-        }
-    }
-    let inv_w=1.0/max(sum_w,1e-6);
-    // Scale propagated variance for spatial correlation across à-trous passes so wide penumbrae
-    // retain accurate sigma_y at step=4/8/16 instead of collapsing to zero after pass 1.
-    let next_var=min(sum_v*inv_w*inv_w*2.2,max(var_c,1e-6));
-    let out_r=sum_r*inv_w;
-    fg_store_atrous_tap(dst_idx,vec4<f32>(out_r,next_var));
-    if is_final { fg_direct_add_to_gi_prepared(id,size,at,n_px,out_r,u_flag); }
-}
-
-@compute @workgroup_size(8,4) fn fg_direct_atrous_1(@builtin(global_invocation_id) id:vec3<u32>) { fg_direct_atrous_pass(id.xy,1,0u); }
-@compute @workgroup_size(8,4) fn fg_direct_atrous_2(@builtin(global_invocation_id) id:vec3<u32>) { fg_direct_atrous_pass(id.xy,2,1u); }
-@compute @workgroup_size(8,4) fn fg_direct_atrous_4(@builtin(global_invocation_id) id:vec3<u32>) { fg_direct_atrous_pass(id.xy,4,2u); }
-@compute @workgroup_size(8,4) fn fg_direct_atrous_8(@builtin(global_invocation_id) id:vec3<u32>) { fg_direct_atrous_pass(id.xy,8,3u); }
-@compute @workgroup_size(8,4) fn fg_direct_atrous_16(@builtin(global_invocation_id) id:vec3<u32>) { fg_direct_atrous_pass(id.xy,16,4u); }

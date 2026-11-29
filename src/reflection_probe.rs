@@ -67,7 +67,7 @@ fn shader() -> String {
         &decals[decals.find("struct DecalInput {").unwrap()..decals.find("fn dc_texel(").unwrap()],
     );
     source.push_str(&decals[decals.find("fn decal_base_color(").unwrap()..]);
-    for name in ["exposed_product", "brdf"] {
+    for name in ["exposed_product", "brdf", "brdf_specular"] {
         source.push_str(&function(scene, name));
         source.push('\n');
     }
@@ -89,6 +89,11 @@ fn shader() -> String {
         // The engine's display bound: its stub here, so the probe always traces.
         "light_visibility_within",
         "rl_lb_skip",
+        // ReSTIR DI local-light stubs: always off in the frozen reflection probe.
+        "direct_local_ready",
+        "direct_local_diffuse",
+        "direct_local_specular",
+        "light_is_local",
         "expose",
         "reflection_report",
         "reflection_needs_environment",

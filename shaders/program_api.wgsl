@@ -170,6 +170,12 @@ fn light_visibility_within(input:SurfaceInput, s:LightSample, unshadowed:vec3<f3
 const RL_LB_SKIPPED:f32=1.0;
 fn rl_lb_skip(s:LightSample, c:vec3<f32>, sum:vec3<f32>) -> bool { return false; }
 // ---- end of light bound ----
+// ---- direct local ReSTIR DI (gi_receiver_pass.rs replaces this block on traced camera shading) ----
+fn direct_local_ready() -> bool { return false; }
+fn direct_local_diffuse(n:vec3<f32>) -> vec3<f32> { return vec3<f32>(0.0); }
+fn direct_local_specular(input:SurfaceInput, n:vec3<f32>, v:vec3<f32>, base:vec3<f32>, metal:f32, rough:f32) -> vec3<f32> { return vec3<f32>(0.0); }
+// ---- end of direct local ReSTIR DI ----
+fn light_is_local(s:LightSample) -> bool { return lights[s.index].kind.x!=0u; }
 
 // Unexposed environment irradiance (lux) around n: the prepared diffuse field, or pi
 // times the constant environment.

@@ -5,7 +5,13 @@ pub(crate) const BINDING: u32 = 68;
 const BYTES: u64 = 48;
 const SOURCE: &str = include_str!("../shaders/gi_receiver_pass.wgsl");
 const RESTIR_GI_SOURCE: &str = include_str!("../shaders/restir_gi.wgsl");
+const RESTIR_DI_SOURCE: &str = include_str!("../shaders/restir_di.wgsl");
 const ENTRY_SEAM: &str = "// ---- GI receiver compute entry ----";
+/// Unified ReSTIR DI for analytical point/spot lights + emissive triangles (`RENDERLAB_RESTIR_DI=0` disables local analytical ReSTIR DI).
+pub(crate) fn restir_di() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("RENDERLAB_RESTIR_DI").map_or(true, |v| v.trim() != "0"))
+}
 #[path = "gi_lookup_probe.rs"]
 mod lookup_probe;
 /// Defaults are approved separately for each path after game-scene picture and memory checks.
@@ -117,6 +123,7 @@ pub(crate) fn kernel_module(head: &str) -> program::Composed {
     let mut kernel = SOURCE.split_once(ENTRY_SEAM).unwrap().1.to_string();
     if program::final_gather() {
         kernel.push_str(RESTIR_GI_SOURCE);
+        kernel.push_str(RESTIR_DI_SOURCE);
     }
     if head.contains(program::SOFTWARE_REFLECTION_GEOMETRY) {
         let old = "const FG_NON_RT:bool=false;";
@@ -294,7 +301,54 @@ fn shade_source_for(mut source: String, eligible: bool, specular: bool, enabled:
             "    gi_pass_load(surface_input,id,size);"
         },
     );
-    source.push_str(SOURCE.split_once(ENTRY_SEAM).unwrap().0);
+    const RDI_STUB_BEGIN: &str = "// ---- direct local ReSTIR DI (gi_receiver_pass.rs replaces this block on traced camera shading) ----\n";
+    const RDI_STUB_END: &str = "// ---- end of direct local ReSTIR DI ----";
+    if let (Some(b), Some(e)) = (source.find(RDI_STUB_BEGIN), source.find(RDI_STUB_END)) {
+        let replacement = format!(
+            "{RDI_STUB_BEGIN}fn direct_local_ready() -> bool {{ return rl_rdi_direct_ready_impl(); }}\nfn direct_local_diffuse(n:vec3<f32>) -> vec3<f32> {{ return rl_rdi_direct_diffuse_impl(n); }}\nfn direct_local_specular(input:SurfaceInput, n:vec3<f32>, v:vec3<f32>, base:vec3<f32>, metal:f32, rough:f32) -> vec3<f32> {{ return rl_rdi_direct_specular_impl(input,n,v,base,metal,rough); }}\n{RDI_STUB_END}"
+        );
+        source.replace_range(b..(e + RDI_STUB_END.len()), &replacement);
+    }
+    let mut head_part = SOURCE.split_once(ENTRY_SEAM).unwrap().0.to_string();
+    if source.contains("var<private> rl_reflection_hit:bool;") {
+        head_part = head_part.replacen(
+            "fn rl_rdi_direct_ready_impl()->bool {\n    return rl_rdi_valid;\n}",
+            "fn rl_rdi_direct_ready_impl()->bool {\n    return rl_rdi_valid && !rl_reflection_hit;\n}",
+            1,
+        );
+    }
+    if source.contains("fn rl_blocked(") {
+        const SPEC_VIS_FAST: &str = r#"fn rl_rdi_spec_vis(input:SurfaceInput, s:LightSample, u:vec2<f32>)->f32 {
+    if s.attenuation==0.0 || !rl_term(RL_TERM_SHADOWS) { return 1.0; }
+    let light=lights[s.index];
+    if light.kind.w==0u { return 1.0; }
+    var source_pt=light.position_range.xyz;
+    let radius=light.source.x;
+    if radius>0.0 {
+        let disk_n=select(s.direction,light.travel_outer.xyz,light.kind.x==2u);
+        let axis=select(vec3<f32>(1.0,0.0,0.0),vec3<f32>(0.0,1.0,0.0),abs(disk_n.x)>0.9);
+        let tangent=unit_normal(cross(disk_n,axis));
+        let bitangent=cross(disk_n,tangent);
+        let r=radius*sqrt(u.x);
+        let phi=6.28318530718*u.y;
+        source_pt+=r*(tangent*cos(phi)+bitangent*sin(phi));
+    }
+    let dir=unit_normal(source_pt-input.receiver.world);
+    let origin=shadow_origin(input.receiver,dir);
+    let delta=source_pt-origin;
+    let dist=length(delta);
+    let tmax=dist-max(1e-4*dist,1e-3);
+    if !(tmax>input.receiver.epsilon) { return 1.0; }
+    let vis=select(1.0,0.0,rl_blocked(origin,delta/dist,input.receiver.epsilon,tmax));
+    return rl_rdi_fade(light.kind.w,vis);
+}"#;
+        head_part = head_part.replacen(
+            "fn rl_rdi_spec_vis(input:SurfaceInput, s:LightSample, u:vec2<f32>)->f32 {\n    return light_visibility(input,s);\n}",
+            SPEC_VIS_FAST,
+            1,
+        );
+    }
+    source.push_str(&head_part);
     source
 }
 /// What a receiver pipeline set is built for: the `Shading` index, the prelude's hash
@@ -310,8 +364,10 @@ struct RgiPipelines {
     filter3: Owned<wgpu::ComputePipeline>,
     resolve: Owned<wgpu::ComputePipeline>,
     rgi_group: Owned<wgpu::BindGroupLayout>,
-    direct: [Owned<wgpu::ComputePipeline>; 6],
-    direct_group: Owned<wgpu::BindGroupLayout>,
+    /// Unified ReSTIR DI (Slice 2): sample, spatial, filter1 (1), filter2_commit (3 -> gi_prepared),
+    /// and wide-penumbra filter2 (2), filter3 (4), filter4 (8 -> gi_prepared) for emissives/large area lights.
+    rdi: [Owned<wgpu::ComputePipeline>; 7],
+    rdi_group: Owned<wgpu::BindGroupLayout>,
 }
 
 /// The receiver's pipelines for one `ReceiverKey`. The renderer keeps them
@@ -324,8 +380,43 @@ pub(in crate::renderer) struct ReceiverPipelines {
     /// empty, or the reuse keys (`reuse`).
     lean: bool,
     group_layout: Owned<wgpu::BindGroupLayout>,
-    /// 1-SPP ReSTIR GI (3 passes) + temporary direct analytical emitter passes (6, removed in Slice 2).
+    /// 1-SPP ReSTIR GI (6 passes) + Unified ReSTIR DI (4 passes).
     rgi: Option<RgiPipelines>,
+}
+
+fn local_lights_digest(lights: &[crate::Light]) -> (bool, bool, u64) {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    let mut has_local = false;
+    let mut has_large_area = false;
+    for (idx, light) in lights.iter().enumerate() {
+        match *light {
+            crate::Light::Directional { .. } => {}
+            crate::Light::Point { position, candela, range, source_radius, cast_shadows } => {
+                has_local = true;
+                if source_radius >= 0.35 {
+                    has_large_area = true;
+                }
+                (1u8, idx as u32).hash(&mut h);
+                for f in position.to_array().into_iter().chain(candela).chain([range.unwrap_or(-1.0), source_radius]) {
+                    f.to_bits().hash(&mut h);
+                }
+                cast_shadows.hash(&mut h);
+            }
+            crate::Light::Spot { position, travel, candela, range, inner, outer, source_radius, cast_shadows } => {
+                has_local = true;
+                if source_radius >= 0.35 {
+                    has_large_area = true;
+                }
+                (2u8, idx as u32).hash(&mut h);
+                for f in position.to_array().into_iter().chain(travel.to_array()).chain(candela).chain([range.unwrap_or(-1.0), inner, outer, source_radius]) {
+                    f.to_bits().hash(&mut h);
+                }
+                cast_shadows.hash(&mut h);
+            }
+        }
+    }
+    (has_local, has_large_area, h.finish())
 }
 
 pub(super) struct Targets {
@@ -352,20 +443,21 @@ pub(super) struct Targets {
     rgi_res_buf: Option<Buffer>,
     /// Half-res 3-bank demodulated L1 SH temporal history + à-trous scratch (binding 35, 3 x half_px x 32 B).
     rgi_sh_buf: Option<Buffer>,
-    /// Per-pixel guide + analytical unshadowed emitter irradiance (binding 32, temporary until Slice 2).
-    fg_direct_guide: Option<Buffer>,
-    /// Per-pixel direct emitter temporal ratio history + à-trous ping-pong (binding 33, temporary until Slice 2).
-    fg_direct_data: Option<Buffer>,
+    /// Full-res double-buffered Unified ReSTIR DI reservoirs + geometry guides (binding 32, 2 x px x 24 B).
+    rdi_res_buf: Option<Buffer>,
+    /// Full-res 3-bank Unified ReSTIR DI temporal EMA + à-trous scratch (binding 33, 3 x px x 16 B).
+    rdi_hist_buf: Option<Buffer>,
     gather_frame: u32,
     previous_vp: Option<glam::Mat4>,
     previous_jittered_inv: Option<glam::Mat4>,
     previous_eye: Option<glam::Vec3>,
     previous_pixel_angle: f32,
     previous_exposure: f32,
+    previous_local_lights: Option<u64>,
     cut_frames: u32,
     direct_allowed: bool,
-    run_direct: bool,
-    direct_step16: bool,
+    run_rdi: bool,
+    rdi_wide: bool,
     size: [u32; 2],
     half_size: [u32; 2],
 }
@@ -374,6 +466,8 @@ pub(super) struct Targets {
 const FG_STATE_HEAD: u64 = 42;
 const RGI_SLOT_BYTES: u64 = 48;
 const RGI_HIST_BYTES: u64 = 32;
+const RDI_RES_BYTES: u64 = 24;
+const RDI_HIST_BYTES: u64 = 16;
 /// The receiver kernel samples no material, so it is built on the shading layout with an empty
 /// group 2 when it validates there, and binds the empty group: every dispatch merges each
 /// resource of its bound groups into wgpu's usage tracking when the command buffer finishes, and
@@ -391,19 +485,25 @@ impl Renderer {
         let max_bind = u64::from(self.device.limits().max_storage_buffer_binding_size);
         let rgi_res_bytes = (2 * half_px * RGI_SLOT_BYTES).max(RGI_SLOT_BYTES);
         let rgi_sh_bytes = (3 * half_px * RGI_HIST_BYTES).max(RGI_HIST_BYTES);
+        let rdi_res_bytes = (2 * pixels * RDI_RES_BYTES).max(RDI_RES_BYTES);
+        let rdi_hist_bytes = (3 * pixels * RDI_HIST_BYTES).max(RDI_HIST_BYTES);
+        let values_with_rdi_bytes = ((pixels + pixels.div_ceil(3)) * BYTES).max(BYTES * 2);
         let rgi_allowed =
             program::final_gather() && rgi_res_bytes <= max_bind && rgi_sh_bytes <= max_bind;
-        let direct_allowed = rgi_allowed && (pixels * 48).max(16) <= max_bind;
-        let guide_bytes = if direct_allowed {
-            (pixels * 32).max(16)
+        let direct_allowed = rgi_allowed
+            && rdi_res_bytes <= max_bind
+            && rdi_hist_bytes <= max_bind
+            && values_with_rdi_bytes <= max_bind;
+        let values_bytes = if direct_allowed {
+            values_with_rdi_bytes
         } else {
-            16
+            (pixels * BYTES).max(BYTES)
         };
         Targets {
             values: Buffer::new(
                 self,
                 "GI prepared receiver",
-                (pixels * BYTES).max(BYTES),
+                values_bytes,
                 wgpu::BufferUsages::STORAGE
                     | if lookup_probe::on() {
                         wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST
@@ -457,19 +557,19 @@ impl Renderer {
                     wgpu::BufferUsages::STORAGE,
                 )
             }),
-            fg_direct_guide: rgi_allowed.then(|| {
+            rdi_res_buf: rgi_allowed.then(|| {
                 Buffer::new(
                     self,
-                    "final gather direct guide",
-                    guide_bytes,
+                    "ReSTIR DI reservoirs",
+                    if direct_allowed { rdi_res_bytes } else { RDI_RES_BYTES },
                     wgpu::BufferUsages::STORAGE,
                 )
             }),
-            fg_direct_data: rgi_allowed.then(|| {
+            rdi_hist_buf: rgi_allowed.then(|| {
                 Buffer::new(
                     self,
-                    "final gather direct history and filter",
-                    if direct_allowed { (pixels * 48).max(16) } else { 16 },
+                    "ReSTIR DI temporal history",
+                    if direct_allowed { rdi_hist_bytes } else { RDI_HIST_BYTES },
                     wgpu::BufferUsages::STORAGE,
                 )
             }),
@@ -479,10 +579,11 @@ impl Renderer {
             previous_eye: None,
             previous_pixel_angle: 0.0,
             previous_exposure: 1.0,
+            previous_local_lights: None,
             cut_frames: 0,
             direct_allowed,
-            run_direct: false,
-            direct_step16: false,
+            run_rdi: false,
+            rdi_wide: false,
             size: [size.width, size.height],
             half_size,
         }
@@ -536,8 +637,14 @@ impl Renderer {
         let current_pixel_angle =
             2.0 * (0.5 * camera.fov_y()).tan() / target.size[1].max(1) as f32;
         let current_exposure = self.lighting.pending.exposure;
-        let mut direct_step16 = false;
-        let run_direct = target.direct_allowed && self.gi.has_emitters();
+        let (has_local, has_large_area, local_hash) = local_lights_digest(&self.lighting.source_lights);
+        let rdi_has_local = restir_di() && has_local && target.direct_allowed;
+        let local_lights_changed = target
+            .previous_local_lights
+            .is_some_and(|prev_h| prev_h != local_hash);
+        let has_emitters = self.gi.has_emitters();
+        let run_rdi = target.direct_allowed && (has_emitters || rdi_has_local);
+        let rdi_wide = has_emitters || has_large_area;
         let mut next_cut_frames = target.cut_frames.saturating_sub(1);
         if gathers {
             self.gi.request_external();
@@ -572,31 +679,6 @@ impl Renderer {
                         .zip(current_vp.to_cols_array())
                         .all(|(&a, b)| (a - b).abs() <= 1e-6)
                 });
-                let fast_camera_or_cut = if let Some(p) = prev {
-                    if camera_still {
-                        false
-                    } else {
-                        let eye_move = (current_eye - prev_eye).length();
-                        let basis = |m: glam::Mat4| {
-                            let w = m.row(3).truncate();
-                            let fwd = if w.length_squared() > 1e-12 {
-                                w.normalize()
-                            } else {
-                                (-m.row(2).truncate()).normalize_or_zero()
-                            };
-                            let right = m.row(0).truncate().normalize_or_zero();
-                            (fwd, right)
-                        };
-                        let (prev_fwd, prev_right) = basis(p);
-                        let (cur_fwd, cur_right) = basis(current_vp);
-                        eye_move >= 0.12
-                            || prev_fwd.dot(cur_fwd).clamp(-1.0, 1.0) <= 0.9995
-                            || prev_right.dot(cur_right).clamp(-1.0, 1.0) <= 0.9995
-                    }
-                } else {
-                    true
-                };
-                direct_step16 = fast_camera_or_cut || self.gi.emitter_moved() || next_cut_frames > 0;
                 let prev_m = prev.unwrap_or(current_vp);
                 let prev_inv = target
                     .previous_jittered_inv
@@ -605,10 +687,12 @@ impl Renderer {
                 let mut words = [0u32; FG_STATE_HEAD as usize];
                 words[0] = u32::from(self.gi.recently_changed())
                     | (u32::from(self.gi.emitter_moved()) << 1)
-                    | (u32::from(direct_step16) << 2)
                     | (u32::from(camera_still) << 3)
-                    | (u32::from(run_direct) << 4)
-                    | (u32::from(self.gi.global_relight()) << 5);
+                    | (u32::from(run_rdi) << 4)
+                    | (u32::from(self.gi.global_relight()) << 5)
+                    | (u32::from(local_lights_changed) << 6)
+                    | (u32::from(rdi_has_local) << 7)
+                    | (u32::from(rdi_wide) << 8);
                 words[1] = target.gather_frame;
                 words[2] = target.gather_frame & 1;
                 words[3] = u32::from(prev.is_some());
@@ -623,8 +707,6 @@ impl Renderer {
                 words[38] = prev_eye.z.to_bits();
                 words[39] = prev_pa.to_bits();
                 words[41] = prev_exp.to_bits();
-                // Word 40 is the GPU-persistent previous estimator mode; preserve it across
-                // normal frames and zero it on cuts/resets so histories stay aligned.
                 if prev.is_some() {
                     self.queue.write_buffer(
                         &state.value,
@@ -650,9 +732,10 @@ impl Renderer {
         target.previous_eye = Some(current_eye);
         target.previous_pixel_angle = current_pixel_angle;
         target.previous_exposure = current_exposure;
+        target.previous_local_lights = Some(local_hash);
         target.cut_frames = next_cut_frames;
-        target.run_direct = run_direct;
-        target.direct_step16 = direct_step16;
+        target.run_rdi = run_rdi;
+        target.rdi_wide = rdi_wide;
         target.table = table;
         target.clear_keys = moved && target.keys.is_some();
         target.region = region;
@@ -788,24 +871,24 @@ impl Renderer {
                 ],
                 immediate_size: 0,
             });
-            let direct_group = self.ledger.own(
+            let rdi_group = self.ledger.own(
                 self.device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-                    label: Some("final gather direct, group 2"),
+                    label: Some("ReSTIR DI, group 2"),
                     entries: &[
                         storage(30, 16),
                         storage(31, FG_STATE_HEAD * 4),
-                        storage(32, 16),
-                        storage(33, 16),
+                        storage(32, RDI_RES_BYTES),
+                        storage(33, RDI_HIST_BYTES),
                     ],
                 }),
                 ResourceKind::BindGroupLayout,
             );
-            let direct_layout = self.device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                label: Some("final gather direct ABI"),
+            let rdi_layout = self.device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("ReSTIR DI ABI"),
                 bind_group_layouts: &[
                     Some(&state.shade_bindings[shading as usize]),
                     Some(&state.array_bindings),
-                    Some(&direct_group),
+                    Some(&rdi_group),
                     Some(&self.lighting.bindings),
                 ],
                 immediate_size: 0,
@@ -818,15 +901,16 @@ impl Renderer {
                 filter3: build_entry(&rgi_layout, "rgi_filter_3"),
                 resolve: build_entry(&rgi_layout, "rgi_resolve"),
                 rgi_group,
-                direct: [
-                    build_entry(&direct_layout, "fg_direct_trace"),
-                    build_entry(&direct_layout, "fg_direct_atrous_1"),
-                    build_entry(&direct_layout, "fg_direct_atrous_2"),
-                    build_entry(&direct_layout, "fg_direct_atrous_4"),
-                    build_entry(&direct_layout, "fg_direct_atrous_8"),
-                    build_entry(&direct_layout, "fg_direct_atrous_16"),
+                rdi: [
+                    build_entry(&rdi_layout, "rdi_sample"),
+                    build_entry(&rdi_layout, "rdi_spatial"),
+                    build_entry(&rdi_layout, "rdi_filter_1"),
+                    build_entry(&rdi_layout, "rdi_filter_2_commit"),
+                    build_entry(&rdi_layout, "rdi_filter_2"),
+                    build_entry(&rdi_layout, "rdi_filter_3"),
+                    build_entry(&rdi_layout, "rdi_filter_4"),
                 ],
-                direct_group,
+                rdi_group,
             });
         }
         let pipeline = lean_built.unwrap_or_else(|| build(&state.shade_layouts[shading as usize]));
@@ -889,16 +973,16 @@ impl Renderer {
             Some(probe_state),
             Some(rgi_res_buf),
             Some(rgi_sh_buf),
-            Some(direct_guide),
-            Some(direct_data),
+            Some(rdi_res_buf),
+            Some(rdi_hist_buf),
         ) = (
             pipelines.rgi.as_ref(),
             target.requests_stand_in.as_ref(),
             target.probe_state.as_ref(),
             target.rgi_res_buf.as_ref(),
             target.rgi_sh_buf.as_ref(),
-            target.fg_direct_guide.as_ref(),
-            target.fg_direct_data.as_ref(),
+            target.rdi_res_buf.as_ref(),
+            target.rdi_hist_buf.as_ref(),
         ) {
             // The cache's list is replaced when its table grows, so the group follows it each frame.
             let requests = self.gi.external_requests();
@@ -936,26 +1020,28 @@ impl Renderer {
             dispatch("rgi_filter_2", &rgi.filter2, &rgi_bg, Some(half_grid));
             dispatch("rgi_filter_3", &rgi.filter3, &rgi_bg, Some(half_grid));
             dispatch("rgi_resolve", &rgi.resolve, &rgi_bg, None);
-            if target.run_direct {
-                let direct_bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                    label: Some("final gather direct, group 2"),
-                    layout: &rgi.direct_group,
+            if target.run_rdi {
+                let rdi_bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("ReSTIR DI, group 2"),
+                    layout: &rgi.rdi_group,
                     entries: &[
                         wgpu::BindGroupEntry { binding: 30, resource: requests.as_entire_binding() },
                         wgpu::BindGroupEntry { binding: 31, resource: probe_state.value.as_entire_binding() },
-                        wgpu::BindGroupEntry { binding: 32, resource: direct_guide.value.as_entire_binding() },
-                        wgpu::BindGroupEntry { binding: 33, resource: direct_data.value.as_entire_binding() },
+                        wgpu::BindGroupEntry { binding: 32, resource: rdi_res_buf.value.as_entire_binding() },
+                        wgpu::BindGroupEntry { binding: 33, resource: rdi_hist_buf.value.as_entire_binding() },
                     ],
                 });
-                let direct_grid = [target.size[0].div_ceil(8), target.size[1].div_ceil(4)];
-                let [direct_trace, atrous1, atrous2, atrous4, atrous8, atrous16] = &rgi.direct;
-                dispatch("fg_direct_trace", direct_trace, &direct_bg, Some(direct_grid));
-                dispatch("fg_direct_atrous_1", atrous1, &direct_bg, Some(direct_grid));
-                dispatch("fg_direct_atrous_2", atrous2, &direct_bg, Some(direct_grid));
-                dispatch("fg_direct_atrous_4", atrous4, &direct_bg, Some(direct_grid));
-                dispatch("fg_direct_atrous_8", atrous8, &direct_bg, Some(direct_grid));
-                if target.direct_step16 {
-                    dispatch("fg_direct_atrous_16", atrous16, &direct_bg, Some(direct_grid));
+                let full_grid = [target.size[0].div_ceil(8), target.size[1].div_ceil(4)];
+                let [rdi_sample, rdi_spatial, rdi_filter_1, rdi_filter_2_commit, rdi_filter_2, rdi_filter_3, rdi_filter_4] = &rgi.rdi;
+                dispatch("rdi_sample", rdi_sample, &rdi_bg, Some(full_grid));
+                dispatch("rdi_spatial", rdi_spatial, &rdi_bg, Some(full_grid));
+                dispatch("rdi_filter_1", rdi_filter_1, &rdi_bg, Some(full_grid));
+                if target.rdi_wide {
+                    dispatch("rdi_filter_2", rdi_filter_2, &rdi_bg, Some(full_grid));
+                    dispatch("rdi_filter_3", rdi_filter_3, &rdi_bg, Some(full_grid));
+                    dispatch("rdi_filter_4", rdi_filter_4, &rdi_bg, Some(full_grid));
+                } else {
+                    dispatch("rdi_filter_2", rdi_filter_2_commit, &rdi_bg, Some(full_grid));
                 }
             }
             return;
@@ -1031,6 +1117,7 @@ mod tests {
             source.push_str(&emitter_readers());
             source.push_str(SOURCE.split_once(ENTRY_SEAM).unwrap().1);
             source.push_str(RESTIR_GI_SOURCE);
+            source.push_str(RESTIR_DI_SOURCE);
             // The final gather's module carries the cache lookup on both paths.
             let source = program::with_cache_lookup(source);
             let module = naga::front::wgsl::parse_str(&source)
@@ -1063,7 +1150,7 @@ mod tests {
             // The kernels this file owns (the shading entries are checked where they are built).
             let mut checked = 0usize;
             for entry in module.entry_points.iter().filter(|e| {
-                e.name.starts_with("rgi_") || e.name.starts_with("fg_") || e.name == "gi_receiver_pass"
+                e.name.starts_with("rgi_") || e.name.starts_with("rdi_") || e.name == "gi_receiver_pass"
             }) {
                 let pipeline = naga::back::spv::PipelineOptions {
                     shader_stage: naga::ShaderStage::Compute,
@@ -1075,7 +1162,7 @@ mod tests {
                 assert!(matches!(written, Ok(Ok(_))), "SPIR-V of {}", entry.name);
                 checked += 1;
             }
-            assert!(checked >= 10, "expected rgi_* + fg_direct_* + gi_receiver_pass entries, got {checked}");
+            assert!(checked >= 14, "expected rgi_* (6) + rdi_* (7) + gi_receiver_pass (1) entries, got {checked}");
         }
     }
     #[test]
@@ -1111,7 +1198,7 @@ mod tests {
             )
             .unwrap();
             for entry in module.entry_points.iter().filter(|e| {
-                e.name.starts_with("rgi_") || e.name.starts_with("fg_") || e.name == "gi_receiver_pass"
+                e.name.starts_with("rgi_") || e.name.starts_with("rdi_") || e.name == "gi_receiver_pass"
             }) {
                 let pipeline = naga::back::spv::PipelineOptions {
                     shader_stage: naga::ShaderStage::Compute,

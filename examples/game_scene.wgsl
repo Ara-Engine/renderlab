@@ -117,8 +117,15 @@ fn shade(s:Surface, input:SurfaceInput) -> vec3<f32> {
         specular=mix(specular,min(traced.rgb*reflectance,vec3<f32>(65504.0)),traced.w);
     }
     var exposed=min(diffuse+specular,vec3<f32>(65504.0));
+    let use_rdi=direct_local_ready();
+    if use_rdi {
+        let local_d=direct_local_diffuse(n)*base*((1.0-metal)/PI);
+        let local_s=direct_local_specular(input,n,v,base,metal,rough);
+        exposed=min(exposed+local_d+local_s,vec3<f32>(65504.0));
+    }
     for(var i=0u;i<light_count();i+=1u) {
         let light=light_sample(i,input);
+        if use_rdi && light_is_local(light) { continue; }
         // The resolved material normal includes normal maps and decals. Keep thin
         // and two-sided receivers; the hero's tinted back-face lighting is separate.
         if light.attenuation==0.0 || (input.material.thin==0u && input.material.double_sided==0u
