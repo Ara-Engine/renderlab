@@ -40,15 +40,24 @@ fn material_in(m:MaterialRecord, input:SurfaceInput) -> Surface {
     return s;
 }
 
-// The GGX lobe the engine traces on RT traced frames (roughness below 0.5); weight 0
-// asks for no rays. Non-RT frames and rough surfaces keep the untraced estimate.
+// The GGX lobe the engine traces on RT and Non-RT traced frames (roughness below 0.5);
+// weight 0 asks for no rays. RL_DEFERRED hands traced reflections to the deferred pass
+// and Virtual-Depth ReBLUR spatiotemporal denoiser.
+const RL_DEFERRED:bool=true;
 fn reflection_lobe(s:Surface, input:SurfaceInput) -> SpecularLobe {
-    return SpecularLobe(s.n,s.rough*s.rough,params.reflect);
+    var v=unit_normal(input.eye-input.world);
+    if dot(v,v)<0.5 { v=s.n; }
+    let ab=environment_dfg(dot(s.n,v),s.rough);
+    let f0=vec3<f32>(0.04)*(1.0-s.metal)+s.base*s.metal;
+    let reflectance=f0*ab.x+vec3<f32>(ab.y);
+    return SpecularLobe(s.n,s.rough*s.rough,params.reflect*dot(reflectance,vec3<f32>(0.2126,0.7152,0.0722)));
 }
 
 // TR1's history hint (docs/m7-mq2.md), as the standard program's: the specular share under
-// uniform light, which moves with the view like the lobe above.
+// uniform light, which moves with the view like the lobe above. Glowing bulbs keep full
+// program evaluation in reflections (never replaced by a coarse GI cache cell).
 fn view_dependence(s:Surface, input:SurfaceInput) -> ViewDependence {
+    if any(params.glow>vec3<f32>(1e-4)) { return ViewDependence(0.0,1.0); }
     var v=unit_normal(input.eye-input.world);
     if dot(v,v)<0.5 { v=s.n; }
     let ab=environment_dfg(dot(s.n,v),s.rough);
@@ -94,22 +103,26 @@ fn shade(s:Surface, input:SurfaceInput) -> vec3<f32> {
     let ab=environment_dfg(dot(n,v),rough);
     let f0=vec3<f32>(0.04)*(1.0-metal)+base*metal;
     let diffuse=exposed_product(indirect_irradiance(input,n),base*((1.0-metal)/PI));
-    let reflected=reflect(-v,n);
-    let radiance=indirect_radiance(input,reflected,rough);
     let reflectance=f0*ab.x+vec3<f32>(ab.y);
-    var specular=exposed_product(radiance,reflectance);
-    if environment_enabled() {
-        specular=environment_product(radiance,reflectance);
-        for(var i=0u;i<environment_lobe_count();i+=1u) {
-            let lobe=environment_lobe(input,i);
-            let w=lobe_weight(lobe.sharpness,rough);
-            if w<=0.0 { continue; }
-            let share=environment_lobe_reflection(input,i,reflected,rough);
-            specular+=w*(environment_product(lobe.illuminance,lobe_specular(n,v,lobe,f0,rough))
-                -environment_product(share,reflectance));
+    var specular=vec3<f32>(0.0);
+    if reflection_needs_environment() {
+        let reflected=reflect(-v,n);
+        let radiance=indirect_radiance(input,reflected,rough);
+        specular=exposed_product(radiance,reflectance);
+        if environment_enabled() {
+            specular=environment_product(radiance,reflectance);
+            for(var i=0u;i<environment_lobe_count();i+=1u) {
+                let lobe=environment_lobe(input,i);
+                let w=lobe_weight(lobe.sharpness,rough);
+                if w<=0.0 { continue; }
+                let share=environment_lobe_reflection(input,i,reflected,rough);
+                specular+=w*(environment_product(lobe.illuminance,lobe_specular(n,v,lobe,f0,rough))
+                    -environment_product(share,reflectance));
+            }
+            specular=max(specular,vec3<f32>(0.0));
         }
-        specular=max(specular,vec3<f32>(0.0));
     }
+    reflection_report(reflectance,specular);
     // Traced reflections replace the untraced sky specular by their traced fraction w,
     // which fades out across roughness 0.35-0.5 (and is 0 off the RT traced path).
     let traced=specular_incident(input);

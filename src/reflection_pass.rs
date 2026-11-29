@@ -259,8 +259,11 @@ pub(super) fn denoise() -> bool {
     *ON.get_or_init(|| std::env::var("RENDERLAB_RL_DENOISE").map_or(true, |v| v != "0"))
 }
 
+/// The composite's 112-byte uniform (prev_vp mat4 + eye_exp vec4 + params vec4 + flags vec4<u32>).
+const COMPOSITE_FRAME_BYTES: u64 = 112;
+
 /// The pass's per-view resources: L (the glossy-pixel list) and its indirect arguments, the pass
-/// uniform, H and R (the room), the counters and the composite's uniform.
+/// uniform, H and R (the room), the counters and the composite's uniform + ReBLUR history banks.
 pub(in crate::renderer) struct PassTargets {
     pub list: Buffer,
     pub list_args: Buffer,
@@ -269,12 +272,17 @@ pub(in crate::renderer) struct PassTargets {
     pub frame: Buffer,
     pub hits: Buffer,
     pub samples: Depth,
-    /// Scratch screen targets for the denoised composite (`denoise()`): raw strata mean + GGX
-    /// alpha (`Rgba16Float`), step-1 à-trous ping (`Rgba16Float`), and lobe normal + bitcast
-    /// world origin (`Rgba32Uint`).
+    /// Scratch & persistent ping-pong screen targets for the Virtual-Depth ReBLUR composite:
+    /// raw 1-SPP sample + hit_t (`Rgba16Float`), step-1 ping (`Rgba16Float`), double-buffered
+    /// non-feedback temporal history (`Rgba16Float`), and double-buffered packed geometry
+    /// (`oct8x2(n)|f16(alpha)<<16`, `world.xyz`, `Rgba32Uint`).
     pub glossy_raw: Option<Depth>,
     pub glossy_ping: Option<Depth>,
-    pub glossy_meta: Option<Depth>,
+    pub glossy_hist: Option<[Depth; 2]>,
+    pub glossy_meta: Option<[Depth; 2]>,
+    pub hist_frame: u32,
+    pub previous_vp: Option<Mat4>,
+    pub previous_exposure: f32,
     /// The view's size (the room's cap is ROOM_PER_PIXEL of its pixels).
     pub size: [u32; 2],
     pub stats: Buffer,
@@ -352,7 +360,17 @@ impl Renderer {
             samples: self.rl_room_samples(room),
             glossy_raw: denoise().then(|| self.rl_scratch_target(size, wgpu::TextureFormat::Rgba16Float, 8, "reflection glossy raw")),
             glossy_ping: denoise().then(|| self.rl_scratch_target(size, wgpu::TextureFormat::Rgba16Float, 8, "reflection glossy ping")),
-            glossy_meta: denoise().then(|| self.rl_scratch_target(size, wgpu::TextureFormat::Rgba32Uint, 16, "reflection glossy meta")),
+            glossy_hist: denoise().then(|| [
+                self.rl_scratch_target(size, wgpu::TextureFormat::Rgba16Float, 8, "reflection glossy hist 0"),
+                self.rl_scratch_target(size, wgpu::TextureFormat::Rgba16Float, 8, "reflection glossy hist 1"),
+            ]),
+            glossy_meta: denoise().then(|| [
+                self.rl_scratch_target(size, wgpu::TextureFormat::Rgba32Uint, 16, "reflection glossy meta 0"),
+                self.rl_scratch_target(size, wgpu::TextureFormat::Rgba32Uint, 16, "reflection glossy meta 1"),
+            ]),
+            hist_frame: 0,
+            previous_vp: None,
+            previous_exposure: 1.0,
             size: [size.width, size.height],
             stats: Buffer::new(
                 self,
@@ -363,7 +381,7 @@ impl Renderer {
             composite: Buffer::new(
                 self,
                 "reflection composite frame",
-                16,
+                COMPOSITE_FRAME_BYTES,
                 wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             ),
             room,
@@ -390,16 +408,11 @@ impl Renderer {
             wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
         )
     }
-    /// Entry capacity of the glossy-pixel list: non-RT checkerboard lists untraced parity pixels
-    /// with count == 0 alongside traced slots, so the list may hold up to 2x room (capped at pixels).
+    /// Entry capacity of the glossy-pixel list: rough checkerboard (RT and Non-RT) lists untraced
+    /// parity pixels with count == 0 alongside traced slots, so the list holds up to 2x room.
     fn rl_list_capacity(&self, room: u64, size: [u32; 2]) -> u64 {
         let pixels = u64::from(size[0]) * u64::from(size[1]);
-        let entries = if self.device.features().contains(wgpu::Features::EXPERIMENTAL_RAY_QUERY) {
-            room
-        } else {
-            room.saturating_mul(2)
-        };
-        entries.min(pixels.max(1))
+        room.saturating_mul(2).min(pixels.max(1))
     }
     /// The glossy-pixel list for `entries` entries.
     fn rl_list(&self, entries: u64) -> Buffer {
@@ -622,31 +635,76 @@ impl Renderer {
     }
 
     /// This frame's pass uniform (the frame counter, the room, the list's capacity, the pass on),
-    /// the counters and the list's length cleared before shading, and the composite's uniform.
-    pub(crate) fn write_reflection_pass_frame(&self) {
+    /// the counters and the list's length cleared before shading, and the composite's 112-byte
+    /// Virtual-Depth ReBLUR frame uniform.
+    pub(crate) fn write_reflection_pass_frame(&mut self, camera: &Camera) {
+        let reset = self
+            .view
+            .reconstruction_state
+            .as_ref()
+            .is_some_and(|s| s.plan.reset)
+            || self.gi.global_relight();
+        let scene_changed = self.gi.recently_changed() || self.gi.emitter_moved();
+        let current_exposure = self.lighting.pending.exposure;
+        let lone = self.view.reflections.frame_words()[2];
+        let frames = self.frames as u32;
         let Some(pass) = self
             .view
             .primary
-            .as_ref()
-            .and_then(|s| s.targets.as_ref())
-            .and_then(|t| t.rl_pass.as_ref())
+            .as_mut()
+            .and_then(|s| s.targets.as_mut())
+            .and_then(|t| t.rl_pass.as_mut())
         else {
             return;
         };
-        let list_cap = self.rl_list_capacity(pass.room, pass.size);
-        let words = [self.frames as u32, pass.room as u32, list_cap as u32, 1];
+        let pixels = u64::from(pass.size[0]) * u64::from(pass.size[1]);
+        let list_cap = pass.room.saturating_mul(2).min(pixels.max(1));
+        let words = [frames, pass.room as u32, list_cap as u32, 1];
         let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_ne_bytes()).collect();
         self.queue.write_buffer(&pass.frame.value, 0, &bytes);
         // The counters and the list's length start each frame at zero before shading.
         self.queue.write_buffer(&pass.stats.value, 0, &[0; STATS_BYTES as usize]);
         self.queue.write_buffer(&pass.list.value, 0, &[0; LIST_HEADER as usize]);
-        // The lone-stratum bound needs at least 4 valid strata (reflections.wgsl): with 2 strata,
-        // `top.w > rest` holds the brighter stratum down to the dimmer and darkens the estimate,
-        // leaving a brightness step where `rl_restarts` doubles 2 strata to 4.
-        let lone = self.view.reflections.frame_words()[2];
-        let words = [lone, 4.0, 0.0, 0.0];
-        let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_ne_bytes()).collect();
-        self.queue.write_buffer(&pass.composite.value, 0, &bytes);
+
+        let current_vp = camera.unjittered().matrix(pass.size[0], pass.size[1]);
+        let current_eye = camera.view().inverse().w_axis.truncate();
+        let prev = pass.previous_vp.filter(|_| !reset);
+        let camera_still = prev.is_some_and(|p| {
+            p.to_cols_array()
+                .iter()
+                .zip(current_vp.to_cols_array())
+                .all(|(&a, b)| (a - b).abs() <= 1e-6)
+        });
+        let prev_exp = if prev.is_some() && pass.previous_exposure > 0.0 {
+            pass.previous_exposure
+        } else {
+            current_exposure
+        };
+        let exp_ratio = (current_exposure / prev_exp.max(1e-12)).clamp(1e-4, 1e4);
+        let prev_vp = prev.unwrap_or(current_vp);
+        pass.hist_frame = pass.hist_frame.wrapping_add(1);
+
+        let mut comp = [0u32; 28];
+        for (i, f) in prev_vp.to_cols_array().iter().enumerate() {
+            comp[i] = f.to_bits();
+        }
+        comp[16] = current_eye.x.to_bits();
+        comp[17] = current_eye.y.to_bits();
+        comp[18] = current_eye.z.to_bits();
+        comp[19] = exp_ratio.to_bits();
+        comp[20] = lone.to_bits();
+        comp[21] = 4.0f32.to_bits();
+        comp[22] = (if prev.is_some() { 1.0f32 } else { 0.0f32 }).to_bits();
+        comp[23] = (if camera_still { 1.0f32 } else { 0.0f32 }).to_bits();
+        comp[24] = pass.hist_frame;
+        comp[25] = u32::from(scene_changed);
+        comp[26] = pass.size[0];
+        comp[27] = pass.size[1];
+        let comp_bytes: Vec<u8> = comp.iter().flat_map(|w| w.to_ne_bytes()).collect();
+        self.queue.write_buffer(&pass.composite.value, 0, &comp_bytes);
+
+        pass.previous_vp = Some(current_vp);
+        pass.previous_exposure = current_exposure;
     }
 }
 
@@ -912,6 +970,16 @@ impl Renderer {
             },
             count: None,
         };
+        let composite_uniform = wgpu::BindGroupLayoutEntry {
+            binding: 3,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Buffer {
+                ty: wgpu::BufferBindingType::Uniform,
+                has_dynamic_offset: false,
+                min_binding_size: wgpu::BufferSize::new(COMPOSITE_FRAME_BYTES),
+            },
+            count: None,
+        };
         let scatter_layout = self.ledger.own(
             self.device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
                 label: Some("reflection composite"),
@@ -919,16 +987,7 @@ impl Renderer {
                     glossy_list,
                     texture(1, wgpu::ShaderStages::FRAGMENT, float),
                     texture(2, both, float),
-                    wgpu::BindGroupLayoutEntry {
-                        binding: 3,
-                        visibility: wgpu::ShaderStages::FRAGMENT,
-                        ty: wgpu::BindingType::Buffer {
-                            ty: wgpu::BufferBindingType::Uniform,
-                            has_dynamic_offset: false,
-                            min_binding_size: wgpu::BufferSize::new(16),
-                        },
-                        count: None,
-                    },
+                    composite_uniform,
                 ],
             }),
             ResourceKind::BindGroupLayout,
@@ -939,9 +998,12 @@ impl Renderer {
                 entries: &[
                     glossy_list,
                     texture(2, both, float),
+                    composite_uniform,
                     texture(4, wgpu::ShaderStages::FRAGMENT, float),
                     texture(5, wgpu::ShaderStages::FRAGMENT, uint),
                     texture(6, wgpu::ShaderStages::FRAGMENT, uint),
+                    texture(7, wgpu::ShaderStages::FRAGMENT, float),
+                    texture(8, wgpu::ShaderStages::FRAGMENT, uint),
                 ],
             }),
             ResourceKind::BindGroupLayout,
@@ -1040,11 +1102,18 @@ impl Renderer {
             "reflection composite atrous1",
             &filter_pl,
             "rl_atrous1_fs",
-            &[Some(wgpu::ColorTargetState {
-                format: wgpu::TextureFormat::Rgba16Float,
-                blend: None,
-                write_mask: wgpu::ColorWrites::ALL,
-            })],
+            &[
+                Some(wgpu::ColorTargetState {
+                    format: wgpu::TextureFormat::Rgba16Float,
+                    blend: None,
+                    write_mask: wgpu::ColorWrites::ALL,
+                }),
+                Some(wgpu::ColorTargetState {
+                    format: wgpu::TextureFormat::Rgba16Float,
+                    blend: None,
+                    write_mask: wgpu::ColorWrites::ALL,
+                }),
+            ],
         );
         let filter_pipeline = make_pipeline("reflection composite filter", &filter_pl, "rl_filter_fs", &[additive_hdr]);
         CompositeKit { scatter_layout, raw_pipeline, scatter_pipeline, filter_layout, atrous1_pipeline, filter_pipeline }
@@ -1074,11 +1143,14 @@ impl Renderer {
                 wgpu::BindGroupEntry { binding: 3, resource: pass.composite.value.as_entire_binding() },
             ],
         });
-        if let (Some(glossy_raw), Some(glossy_ping), Some(glossy_meta)) = (
+        if let (Some(glossy_raw), Some(glossy_ping), Some(glossy_hist), Some(glossy_meta)) = (
             pass.glossy_raw.as_ref(),
             pass.glossy_ping.as_ref(),
+            pass.glossy_hist.as_ref(),
             pass.glossy_meta.as_ref(),
         ) {
+            let wbank = (pass.hist_frame & 1) as usize;
+            let rbank = 1 - wbank;
             {
                 let mut scatter = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                     label: Some("reflection composite scatter"),
@@ -1090,7 +1162,7 @@ impl Renderer {
                             ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), store: wgpu::StoreOp::Store },
                         }),
                         Some(wgpu::RenderPassColorAttachment {
-                            view: &glossy_meta.view,
+                            view: &glossy_meta[wbank].view,
                             depth_slice: None,
                             resolve_target: None,
                             ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), store: wgpu::StoreOp::Store },
@@ -1111,20 +1183,31 @@ impl Renderer {
                 entries: &[
                     wgpu::BindGroupEntry { binding: 0, resource: pass.list.value.as_entire_binding() },
                     wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&deferred.0.view) },
+                    wgpu::BindGroupEntry { binding: 3, resource: pass.composite.value.as_entire_binding() },
                     wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(&glossy_raw.view) },
-                    wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::TextureView(&glossy_meta.view) },
+                    wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::TextureView(&glossy_meta[wbank].view) },
                     wgpu::BindGroupEntry { binding: 6, resource: wgpu::BindingResource::TextureView(&t.hit.view) },
+                    wgpu::BindGroupEntry { binding: 7, resource: wgpu::BindingResource::TextureView(&glossy_hist[rbank].view) },
+                    wgpu::BindGroupEntry { binding: 8, resource: wgpu::BindingResource::TextureView(&glossy_meta[rbank].view) },
                 ],
             });
             {
                 let mut atrous1 = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                     label: Some("reflection composite atrous1"),
-                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                        view: &glossy_ping.view,
-                        depth_slice: None,
-                        resolve_target: None,
-                        ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), store: wgpu::StoreOp::Store },
-                    })],
+                    color_attachments: &[
+                        Some(wgpu::RenderPassColorAttachment {
+                            view: &glossy_ping.view,
+                            depth_slice: None,
+                            resolve_target: None,
+                            ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), store: wgpu::StoreOp::Store },
+                        }),
+                        Some(wgpu::RenderPassColorAttachment {
+                            view: &glossy_hist[wbank].view,
+                            depth_slice: None,
+                            resolve_target: None,
+                            ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), store: wgpu::StoreOp::Store },
+                        }),
+                    ],
                     depth_stencil_attachment: None,
                     timestamp_writes: None,
                     occlusion_query_set: None,
@@ -1140,9 +1223,12 @@ impl Renderer {
                 entries: &[
                     wgpu::BindGroupEntry { binding: 0, resource: pass.list.value.as_entire_binding() },
                     wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&deferred.0.view) },
+                    wgpu::BindGroupEntry { binding: 3, resource: pass.composite.value.as_entire_binding() },
                     wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(&glossy_ping.view) },
-                    wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::TextureView(&glossy_meta.view) },
+                    wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::TextureView(&glossy_meta[wbank].view) },
                     wgpu::BindGroupEntry { binding: 6, resource: wgpu::BindingResource::TextureView(&t.hit.view) },
+                    wgpu::BindGroupEntry { binding: 7, resource: wgpu::BindingResource::TextureView(&glossy_hist[rbank].view) },
+                    wgpu::BindGroupEntry { binding: 8, resource: wgpu::BindingResource::TextureView(&glossy_meta[rbank].view) },
                 ],
             });
             let mut filter = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {

@@ -60,18 +60,19 @@ fn rl_hits_distance(record:vec4<u32>,origin:vec3<f32>)->f32 {
     rl_hit_lights_prepare(h.input.world);
     rl_load_parameters(h.batch);
     let hs=surface(h.input);
+    let hit_t=distance(h.input.world,origin);
+    let enc_t=min(max(hit_t,0.0)+1.0,65000.0);
     // A rough lobe's hit whose cone covers the radiance cache's cell there takes the cell's
     // outgoing radiance (RENDERLAB_RL_CACHE_HITS, reflection_cache_hits.wgsl) when the hit's
     // own response is diffuse-dominated: the cell holds a Lambertian value, so a glossy, dark or
     // metallic hit surface (whose reflection is mostly its specular) keeps the full program.
     if h.visible && rl_cache_suits(hs,h.input) {
-        let t=rl_hits_distance(record,origin);
-        let cached=rl_cache_hit(record,origin,d,t,cone.x+cone.y*t,sqrt(alpha));
+        let cached=rl_cache_hit(record,origin,d,hit_t,cone.x+cone.y*hit_t,sqrt(alpha));
         if cached.w>0.0 {
-            textureStore(rl_hit_samples_out,at_slot,rl_f16_nearest(vec4<f32>(rl_finite(expose(cached.rgb)),1.0)));
+            textureStore(rl_hit_samples_out,at_slot,rl_f16_nearest(vec4<f32>(rl_finite(expose(cached.rgb)),enc_t)));
             return;
         }
     }
     let radiance=select(vec3<f32>(0.0),rl_finite(shade(hs,h.input)),h.visible);
-    textureStore(rl_hit_samples_out,at_slot,rl_f16_nearest(vec4<f32>(radiance,1.0)));
+    textureStore(rl_hit_samples_out,at_slot,rl_f16_nearest(vec4<f32>(radiance,enc_t)));
 }

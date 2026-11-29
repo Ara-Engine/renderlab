@@ -154,10 +154,10 @@ const HIT_LOCAL_UNSHADOWED: &str = "    if rl_reflection_hit && lights[s.index].
 /// once instead of every stratum repeating all of them. One stratum (mirrors) and camera
 /// receivers take every sample, as before. The blocker search, which sets the penumbra's
 /// width, stays whole. `RENDERLAB_RL_SPLIT=0` keeps every sample at every hit.
-const RL_SPLIT: [(&str, &str); 4] = [
+const RL_SPLIT: [(&str, &str); 6] = [
     (
         "    for(var i=0u;i<samples;i+=1u) {\n",
-        "    let rl_step=select(1u,min(rl_hit_strata,samples),rl_reflection_hit);\n    var visited=0u;\n    for(var i=select(0u,(rl_hit_stratum+rl_light_frame.info.z)%rl_step,rl_reflection_hit);i<samples;i+=rl_step) {\n        visited+=1u;\n",
+        "    let rl_step=select(1u,max(samples,min(rl_hit_strata,samples)),rl_reflection_hit);\n    var visited=0u;\n    for(var i=select(0u,(rl_hit_stratum+rl_light_frame.info.z)%rl_step,rl_reflection_hit);i<samples;i+=rl_step) {\n        visited+=1u;\n",
     ),
     (
         "    return lit/f32(samples);\n",
@@ -170,6 +170,14 @@ const RL_SPLIT: [(&str, &str); 4] = [
     (
         "        return soft/24.0;\n",
         "        return soft/f32(visited);\n",
+    ),
+    (
+        "    let t=(ndc.xy*vec2<f32>(0.5,-0.5)+vec2<f32>(0.5))*extent-vec2<f32>(0.5);\n",
+        "    let t=(ndc.xy*vec2<f32>(0.5,-0.5)+vec2<f32>(0.5))*extent-vec2<f32>(0.5);\n    if rl_reflection_hit {\n        let c_px=clamp(vec2<i32>(round(t)),vec2<i32>(0),vec2<i32>(extent)-vec2<i32>(1));\n        let tap_ndc=((vec2<f32>(c_px)+vec2<f32>(0.5))/extent-vec2<f32>(0.5))*vec2<f32>(2.0,-2.0);\n        let reference=ndc.z+clamp(dot(slope,tap_ndc-ndc.xy),0.0,max_up)+bias;\n        let stored=textureLoad(rl_local_depth,c_px+vec2<i32>(rl_light_frame.tiles[slot].xy),rl_local_slice(light.kind.w,layer),0);\n        return select(0.0,1.0,reference>=stored);\n    }\n",
+    ),
+    (
+        "    if light.source.x>0.0 {\n",
+        "    if light.source.x>0.0 {\n",
     ),
 ];
 /// U-RTVIS reflection history (shaders/reflections_history.wgsl): the wgpu renderer's primary
@@ -412,7 +420,7 @@ pub(crate) fn pass_block(composed: Composed) -> Composed {
     } else {
         REFLECTION_LOBE.to_owned()
     };
-    if composed.source.contains(SOFTWARE_REFLECTION_GEOMETRY) && rl_checker_on() {
+    if rl_checker_on() {
         lobe = lobe.replacen(
             "const RL_PASS_CHECKER:bool=false;",
             "const RL_PASS_CHECKER:bool=true;",
@@ -448,7 +456,7 @@ pub(crate) fn pass_block(composed: Composed) -> Composed {
 /// (w = 0). The inline trace and its hit shading after the gate are then dead code, which the
 /// compiler drops: their registers were most of the shading kernel's reflection cost.
 const PASS_GATE_LISTED: &str = "    if RL_PASS && RL_DEFERRED_PROGRAM {
-        let skip=RL_PASS_CHECKER && rough>=0.16 && (((pixel.x^pixel.y^(rl_pass_frame.x&1u))&1u)!=0u);
+        let skip=RL_PASS_CHECKER && rough>=0.25 && (((pixel.x^pixel.y^(rl_pass_frame.x&1u))&1u)!=0u);
         let ok=skip || rl_any_stratum(count,radial,rotation,basis,local_v,v,alpha,side);
         if skip {count=0u;}
         if ok && rl_room_reserve(count,traced,lobe.weight) {
@@ -590,8 +598,8 @@ pub(crate) fn rl_pass_switches(source: String) -> String {
 pub(crate) const RL_PASS_SEAMS: [(&str, &str, &str); 5] = [
     (
         "missblack",
-        "textureStore(rl_samples,at,rl_f16_nearest(vec4<f32>(rl_sky(d,cone_alpha),1.0)));",
-        "textureStore(rl_samples,at,vec4<f32>(0.0,0.0,0.0,1.0));",
+        "textureStore(rl_samples,at,rl_f16_nearest(vec4<f32>(rl_sky(d,cone_alpha),65000.0)));",
+        "textureStore(rl_samples,at,vec4<f32>(0.0,0.0,0.0,65000.0));",
     ),
     (
         "hitblack",
@@ -600,7 +608,7 @@ pub(crate) const RL_PASS_SEAMS: [(&str, &str, &str); 5] = [
     ),
     (
         "lone",
-        "if lone>0.0 && valid>1u && f32(valid)>=rl_composite_frame.y {",
+        "if lone>0.0 && valid>1u && f32(valid)>=rl_composite_frame.params.y {",
         "if lone>0.0 && valid>1u {",
     ),
     // The trace without its per-receiver counters, and without its casts (every ray a miss),
@@ -752,14 +760,9 @@ pub(crate) fn cache_hits_rough() -> Option<f32> {
     cache_hits_env().unwrap_or(Some(CACHE_HITS_DEFAULT))
 }
 /// The minimum roughness for modules composed on `head`: the switch's value when set, else the
-/// default on non-RT heads (which declare the software reflection geometry), none with rays.
-fn cache_hits_for(head: &str) -> Option<f32> {
-    match cache_hits_env() {
-        Some(set) => set,
-        None => head
-            .contains(SOFTWARE_REFLECTION_GEOMETRY)
-            .then_some(CACHE_HITS_DEFAULT),
-    }
+/// default (0.25) on both RT and Non-RT heads so rough diffuse hits read the world radiance cache.
+fn cache_hits_for(_head: &str) -> Option<f32> {
+    cache_hits_env().unwrap_or(Some(CACHE_HITS_DEFAULT))
 }
 /// `RENDERLAB_RL_CACHE_TRACE=1` puts the lookup back in the trace kernel, where it cost more
 /// trace time than it saved hit time.
@@ -788,9 +791,11 @@ fn software_reflection_api() -> String {
         assert_eq!(api.matches(from).count(), 1, "R1 reflection seam moved");
         api = api.replacen(from, to, 1);
     }
-    let glossy_max = "const RL_GLOSSY_MAX:u32=2u;";
-    assert_eq!(api.matches(glossy_max).count(), 1, "R1 software glossy max seam moved");
-    api = api.replacen(glossy_max, "const RL_GLOSSY_MAX:u32=1u;", 1);
+    assert_eq!(
+        api.matches("const RL_GLOSSY_MAX:u32=1u;").count(),
+        1,
+        "R1 software glossy max seam moved"
+    );
     assert!(!api.contains("RL_SCENE") && !api.contains("ray_query"));
     api
 }
@@ -1639,7 +1644,12 @@ pub(crate) fn compose_hits(
     }
     // The hit entry follows the program, so the range stays.
     if declares(program, "fn", "view_dependence") {
-        composed.source.push_str(&CACHE_SUITS.replacen("RL_CACHE_SHARE_BOUND", &format!("{:?}", cache_share()), 1));
+        let suits = if declares(program, "fn", "emission") {
+            CACHE_SUITS_EMIT
+        } else {
+            CACHE_SUITS
+        };
+        composed.source.push_str(&suits.replacen("RL_CACHE_SHARE_BOUND", &format!("{:?}", cache_share()), 1));
     } else {
         composed.source.push_str(CACHE_SUITS_NEVER);
     }
@@ -1648,12 +1658,10 @@ pub(crate) fn compose_hits(
 }
 /// Whether a reflection hit's own surface may take the cache's Lambertian value
 /// (shaders/reflection_hits.wgsl): its view-dependent share of the response (the program's
-/// `view_dependence`, as TR1's hint uses it) is under the share bound. A glossy, dark or
-/// metallic hit surface, whose reflection is mostly its specular, keeps the full program; so does
-/// every hit of a program that declares no view dependence. At 0.6 the dark glossy figure's hard
-/// near-black reflection in Showcase's copper sphere is gone (max 27 codes on 4 px of the sphere
-/// against 146 on 482 px ungated); 0.25 matched cache-off but kept little of the saving.
+/// `view_dependence`, as TR1's hint uses it) is under the share bound, and emitting surfaces
+/// retain full program evaluation so glowing objects reflect brightly even on rough surfaces.
 const CACHE_SUITS: &str = "\nfn rl_cache_suits(s:Surface,input:SurfaceInput)->bool { return view_dependence(s,input).share<RL_CACHE_SHARE_BOUND; }\n";
+const CACHE_SUITS_EMIT: &str = "\nfn rl_cache_suits(s:Surface,input:SurfaceInput)->bool { return view_dependence(s,input).share<RL_CACHE_SHARE_BOUND && !any(emission(s,input)>vec3<f32>(1e-4)); }\n";
 /// The share bound (0.6), or `RENDERLAB_RL_CACHE_SHARE` (0-1).
 fn cache_share() -> f32 {
     static SHARE: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
@@ -1666,12 +1674,12 @@ fn cache_share() -> f32 {
     })
 }
 const CACHE_SUITS_NEVER: &str ="\nfn rl_cache_suits(s:Surface,input:SurfaceInput)->bool { return false; }\n";
-/// `RENDERLAB_RL_HIT_OWN_PROGRAM=1` (measurement, off by default): in a mixed-program frame each
-/// hit is shaded by its own draw's program, with its own parameters. More correct than inline's
-/// fallback (an emitter's reflection glows), but a visible change (docs/m7-gaps.md, Programs).
+/// `RENDERLAB_RL_HIT_OWN_PROGRAM=0` disables own-program hit shading (default ON): in a
+/// mixed-program frame each hit is shaded by its own draw's program and parameters so glowing
+/// objects and custom materials reflect accurately instead of darkening under the receiver's program.
 pub(crate) fn hit_own_program() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("RENDERLAB_RL_HIT_OWN_PROGRAM").is_ok_and(|v| v == "1"))
+    *ON.get_or_init(|| std::env::var("RENDERLAB_RL_HIT_OWN_PROGRAM").map_or(true, |v| v != "0"))
 }
 /// shaders/reflection_hits.wgsl's seams for inline's fallback in mixed frames: a record belongs to
 /// the module of its receiver's program (the primary hit at the record's pixel), and the hit's

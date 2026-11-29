@@ -124,7 +124,7 @@ fn rl_list_length()->u32 { return min(rl_glossy.count,rl_pass_frame.z); }
         if dot(d,side)<=0.0 {continue;}
         let traced=rl_cast(origin,d,epsilon);
         if traced.record.x==0u {
-            textureStore(rl_samples,at,rl_f16_nearest(vec4<f32>(rl_sky(d,cone_alpha),1.0)));
+            textureStore(rl_samples,at,rl_f16_nearest(vec4<f32>(rl_sky(d,cone_alpha),65000.0)));
             continue;
         }
         // Share the lighting cache's outgoing radiance when the cone covers a
@@ -132,7 +132,8 @@ fn rl_list_length()->u32 { return min(rl_glossy.count,rl_pass_frame.z); }
         // lobes; those hits retain the full material and lighting evaluation.
         let cached=rl_cache_hit(traced.record,origin,d,traced.t,cone.x+cone.y*traced.t,sqrt(alpha));
         if cached.w>0.0 {
-            textureStore(rl_samples,at,rl_f16_nearest(vec4<f32>(rl_finite(expose(cached.rgb)),1.0)));
+            let enc_t=min(max(traced.t,0.0)+1.0,65000.0);
+            textureStore(rl_samples,at,rl_f16_nearest(vec4<f32>(rl_finite(expose(cached.rgb)),enc_t)));
             continue;
         }
         // A hit before its H append (the Mac's S4a hit reuse replaces this line under

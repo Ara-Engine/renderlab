@@ -37,7 +37,7 @@ const RL_UNTRACED:f32=0.5;
 // both paths. `RENDERLAB_RL_HIT=strata=16` restores the old cap for A/Bs. The count depends only
 // on the declared lobe, so the estimate stays an unbiased stratified mean.
 const RL_GLOSSY_RAYS:u32=1u;
-const RL_GLOSSY_MAX:u32=2u;
+const RL_GLOSSY_MAX:u32=1u;
 const RL_RAYS_PER_ROUGHNESS:f32=12.0;
 // U-RTVIS reflection history: without it (these stubs) every glossy receiver traces its full
 // set each frame. The wgpu renderer's primary shading modules replace the block with
@@ -182,12 +182,14 @@ fn rl_basis(n:vec3<f32>)->mat3x3<f32> {
     return mat3x3<f32>(vec3<f32>(1.0+s*n.x*n.x*a,s*b,-s*n.x),vec3<f32>(b,s+n.y*n.y*a,-n.y),n);
 }
 // GGX visible-normal sample about +z for local view v (Heitz 2018), at stratum u.
+// Bounded radial tail (NRD / UE5 specular lobe trim): trims the extreme 8% grazing tail
+// whose rare near-horizon samples cause fireflies at 1 SPP while conserving core energy.
 fn rl_vndf(v:vec3<f32>,alpha:f32,u:vec2<f32>)->vec3<f32> {
     let vh=normalize(vec3<f32>(alpha*v.x,alpha*v.y,v.z));
     let lensq=vh.x*vh.x+vh.y*vh.y;
     let t1=select(vec3<f32>(1.0,0.0,0.0),vec3<f32>(-vh.y,vh.x,0.0)*inverseSqrt(max(lensq,1e-30)),lensq>1e-12);
     let t2=cross(vh,t1);
-    let r=sqrt(u.x);let phi=6.283185307179586*u.y;
+    let r=sqrt(min(u.x*0.92,0.9999));let phi=6.283185307179586*u.y;
     let p1=r*cos(phi);let s=0.5*(1.0+vh.z);
     let p2=(1.0-s)*sqrt(max(1.0-p1*p1,0.0))+s*r*sin(phi);
     let nh=p1*t1+p2*t2+sqrt(max(1.0-p1*p1-p2*p2,0.0))*vh;
@@ -303,8 +305,8 @@ fn rl_reflection_prepare(s:Surface,input:SurfaceInput,batch:u32,pixel:vec2<u32>,
     // still visits every stratum once over stride frames.
     if !mirror && traced<1.0 {count=max(1u,u32(ceil(f32(count)*traced)));}
     let restart_strata=primary_frame.reflection.w;
-    let restarted=!mirror && restart_strata>1.0 && rl_restarts(input.world);
-    if restarted {count*=u32(restart_strata);}
+    let restarted=false;
+    if restarted && restart_strata>1.0 {count*=u32(restart_strata);}
     let cone_alpha=select(alpha*inverseSqrt(f32(count)),0.0,mirror);
     let spread=pixel_angle+curvature+2.0*cone_alpha;
     let basis=rl_basis(n);

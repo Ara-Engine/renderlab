@@ -1,20 +1,35 @@
-// U-RTVIS deferred reflection composite (docs/design-reflection-pass.md): after rl_trace_pixels
-// and reflection_hits, each entry of the frame's glossy-pixel list draws one point at its pixel.
-// Its strata samples (its slots of R) are averaged as the inline loop averages them, with the same
-// lone-stratum bound, and the HDR target gains w x reflectance x that mean (RL#79's binding 62:
-// reflectance rgb times fog transmittance, w in alpha). Shading left rgb 0 with w, so nothing is
-// subtracted (root, 2026-11-13). Additive blending; alpha (TR1's view hint) is kept. The draw's
-// vertex count is the list's length (rl_list_args), so a view with no glossy pixels draws none.
+// U-RTVIS deferred reflection composite + Virtual-Depth ReBLUR spatiotemporal specular denoiser
+// (docs/design-reflection-pass.md, docs/design-core-pipeline.md Slice 3):
+//   Pass 1 (rl_scatter_fs): scatters each listed glossy pixel's raw 1-SPP sample + hit distance
+//     into glossy_raw (a = hit_t + 1, or -1 for checkerboard-skipped rough pixels) and packs
+//     (oct8x2(normal) | f16(alpha)<<16, world.xyz) into glossy_meta[wbank].
+//   Pass 2 (rl_atrous1_fs): reconstructs checkerboard-skipped rough pixels, suppresses isolated
+//     1-pixel VNDF outliers, reprojects previous-frame history using virtual hit-depth parallax
+//     for glossy surfaces (rough < 0.30, falling back to surface reprojection on curved silhouettes
+//     or rough >= 0.30), applies per-channel 3x3 neighborhood variance clipping, writes pure
+//     non-feedback temporal history to glossy_hist[wbank], and writes step-1 output to glossy_ping.
+//   Pass 3 (rl_filter_fs): hit-distance- and roughness-scaled edge-aware à-trous (razor-sharp
+//     contact reflections at small hit_t, velvety smooth distant glossy lobes) + additive HDR
+//     composite (w * reflectance * rgb, keeping HDR alpha = TR1 view hint).
+//   Exact mirrors (rough < 0.05) bypass all spatial and temporal filtering cleanly.
 struct RlGlossyEntries { count:u32, header:array<u32,3>, entries:array<vec4<u32>> };
 @group(0) @binding(0) var<storage,read> rl_glossy:RlGlossyEntries;
 @group(0) @binding(1) var rl_samples:texture_2d<f32>;
 @group(0) @binding(2) var rl_reflectance:texture_2d<f32>;
-// x the lone-stratum bound (primary_frame.reflection.z), y minimum valid strata (4).
-@group(0) @binding(3) var<uniform> rl_composite_frame:vec4<f32>;
-// Edge-aware glossy denoise inputs (bindings 4-6, bound only by rl_atrous1_fs / rl_filter_fs).
+// 112-byte uniform: previous unjittered VP, current eye + exposure ratio, lone/strata/valid/still, flags.
+struct RlCompositeFrame {
+    prev_vp:mat4x4<f32>,
+    eye_exp:vec4<f32>,
+    params:vec4<f32>,
+    flags:vec4<u32>,
+};
+@group(0) @binding(3) var<uniform> rl_composite_frame:RlCompositeFrame;
+// Denoiser inputs (bindings 4-8, bound by rl_atrous1_fs / rl_filter_fs).
 @group(0) @binding(4) var rl_glossy_raw:texture_2d<f32>;
 @group(0) @binding(5) var rl_glossy_meta:texture_2d<u32>;
 @group(0) @binding(6) var rl_primary_hit:texture_2d<u32>;
+@group(0) @binding(7) var rl_glossy_hist:texture_2d<f32>;
+@group(0) @binding(8) var rl_glossy_prev_meta:texture_2d<u32>;
 const RL_LUMA:vec3<f32>=vec3<f32>(0.2126,0.7152,0.0722);
 
 fn rl_oct_decode(word:u32)->vec3<f32> {
@@ -23,6 +38,29 @@ fn rl_oct_decode(word:u32)->vec3<f32> {
     let sign=select(vec2<f32>(-1.0),vec2<f32>(1.0),e>=vec2<f32>(0.0));
     let xy=select((vec2<f32>(1.0)-abs(e.yx))*sign,e,z>=0.0);
     return normalize(vec3<f32>(xy,z));
+}
+fn rl_pack_meta_x(n_oct16:u32, alpha:f32)->u32 {
+    let e=unpack2x16snorm(n_oct16);
+    let n8=pack4x8snorm(vec4<f32>(e,0.0,0.0))&0xffffu;
+    let a16=pack2x16float(vec2<f32>(clamp(alpha,1e-4,1.0),0.0))&0xffffu;
+    return n8|(a16<<16u);
+}
+fn rl_unpack_meta_n(word:u32)->vec3<f32> {
+    let e=unpack4x8snorm(word&0xffffu).xy;
+    let z=1.0-abs(e.x)-abs(e.y);
+    let sign=select(vec2<f32>(-1.0),vec2<f32>(1.0),e>=vec2<f32>(0.0));
+    let xy=select((vec2<f32>(1.0)-abs(e.yx))*sign,e,z>=0.0);
+    return normalize(vec3<f32>(xy,z));
+}
+fn rl_unpack_meta_alpha(word:u32)->f32 {
+    return max(unpack2x16float(word>>16u).x,1e-4);
+}
+fn rl_reproject_px(world:vec3<f32>, size:vec2<f32>)->vec3<f32> {
+    let clip=rl_composite_frame.prev_vp*vec4<f32>(world,1.0);
+    if clip.w<=1e-6 { return vec3<f32>(-1.0); }
+    let ndc=clip.xyz/clip.w;
+    if any(abs(ndc.xy)>vec2<f32>(1.0)) || ndc.z<0.0 || ndc.z>1.0 { return vec3<f32>(-1.0); }
+    return vec3<f32>((ndc.x*0.5+0.5)*size.x,(0.5-ndc.y*0.5)*size.y,1.0);
 }
 
 struct RlCompositePoint { @builtin(position) position:vec4<f32>, @location(0) @interpolate(flat) entry:u32 };
@@ -34,7 +72,7 @@ struct RlCompositePoint { @builtin(position) position:vec4<f32>, @location(0) @i
     let ndc=vec2<f32>(centre.x/size.x*2.0-1.0,1.0-centre.y/size.y*2.0);
     return RlCompositePoint(vec4<f32>(ndc,0.0,1.0),entry);
 }
-// Unweighted strata mean (rgb) and valid flag (w = 1 when valid, 0 otherwise) for one list entry.
+// Unweighted strata mean (rgb) and encoded hit distance (a = hit_t + 1.0 when valid, 0.0 otherwise).
 fn rl_entry_mean(entry:u32)->vec4<f32> {
     let b=rl_glossy.entries[entry*3u+1u];
     let c=rl_glossy.entries[entry*3u+2u];
@@ -42,23 +80,25 @@ fn rl_entry_mean(entry:u32)->vec4<f32> {
     let count=(b.w>>16u)&31u;
     if count==0u {return vec4<f32>(0.0);}
     let width=u32(textureDimensions(rl_samples).x);
-    var sum=vec3<f32>(0.0);var top=vec4<f32>(0.0);var valid=0u;
+    var sum=vec3<f32>(0.0);var top=vec4<f32>(0.0);var dist_sum=0.0;var valid=0u;
     for(var k=0u;k<count;k+=1u) {
         let slot=first+k;
         let s=textureLoad(rl_samples,vec2<i32>(vec2<u32>(slot%width,slot/width)),0);
-        if s.a!=1.0 {continue;}
+        if !(s.a>0.0) {continue;}
         sum+=s.rgb;
+        dist_sum+=max(s.a-1.0,0.0);
         let level=dot(s.rgb,RL_LUMA);
         if level>top.w {top=vec4<f32>(s.rgb,level);}
         valid+=1u;
     }
     if valid==0u {return vec4<f32>(0.0);}
-    let lone=rl_composite_frame.x;
-    if lone>0.0 && valid>1u && f32(valid)>=rl_composite_frame.y {
+    let lone=rl_composite_frame.params.x;
+    if lone>0.0 && valid>1u && f32(valid)>=rl_composite_frame.params.y {
         let rest=max(dot(sum,RL_LUMA)-top.w,0.0)*lone;
         if top.w>rest {sum-=top.rgb*(1.0-rest/top.w);}
     }
-    return vec4<f32>(sum/f32(valid),1.0);
+    let inv_v=1.0/f32(valid);
+    return vec4<f32>(sum*inv_v,min(dist_sum*inv_v+1.0,65000.0));
 }
 @fragment fn rl_composite_fs(point:RlCompositePoint)->@location(0) vec4<f32> {
     let c=rl_glossy.entries[point.entry*3u+2u];
@@ -69,10 +109,8 @@ fn rl_entry_mean(entry:u32)->vec4<f32> {
     if mean.a<=0.0 {return vec4<f32>(0.0);}
     return vec4<f32>(reflectance.a*reflectance.rgb*mean.rgb,0.0);
 }
-// Pass 1 of the denoised composite: scatter each glossy pixel's raw strata mean + GGX alpha and
-// its octahedral lobe normal + bitcast world origin into screen-space scratch targets (cleared to 0).
-// Checkerboard-skipped rough pixels (count == 0) scatter negative alpha + valid geometry so
-// rl_atrous1_fs reconstructs them from traced co-planar neighbours without polluting traced taps.
+// Pass 1: scatter raw 1-SPP sample + encoded hit distance (a = hit_t + 1.0, or -1.0 if checkerboard
+// skipped) and packed geometry (oct8x2(n) | f16(alpha)<<16, world.xyz) into glossy_meta[wbank].
 struct RlScatterOut { @location(0) raw:vec4<f32>, @location(1) geom:vec4<u32> };
 @fragment fn rl_scatter_fs(point:RlCompositePoint)->RlScatterOut {
     let a=rl_glossy.entries[point.entry*3u];
@@ -82,147 +120,329 @@ struct RlScatterOut { @location(0) raw:vec4<f32>, @location(1) geom:vec4<u32> };
     let reflectance=textureLoad(rl_reflectance,p,0);
     if !(reflectance.a>0.0) {return RlScatterOut(vec4<f32>(0.0),vec4<u32>(0u));}
     let alpha=max(unpack2x16float(b.w&0xffffu).x,1e-4);
+    let geom_meta=vec4<u32>(rl_pack_meta_x(b.x,alpha),a.x,a.y,a.z);
     let count=(b.w>>16u)&31u;
     if count==0u {
-        return RlScatterOut(vec4<f32>(0.0,0.0,0.0,-alpha),vec4<u32>(b.x,a.x,a.y,a.z));
+        return RlScatterOut(vec4<f32>(0.0,0.0,0.0,-1.0),geom_meta);
     }
     let mean=rl_entry_mean(point.entry);
     if mean.a<=0.0 {return RlScatterOut(vec4<f32>(0.0),vec4<u32>(0u));}
-    return RlScatterOut(vec4<f32>(mean.rgb,alpha),vec4<u32>(b.x,a.x,a.y,a.z));
+    return RlScatterOut(mean,geom_meta);
 }
-// Shared edge-aware à-trous kernel over listed glossy pixels: locked to placement ID, lobe normal,
-// translation-invariant tangent-plane distance and GGX alpha, with optional firefly suppression.
-// Returns (rgb, 1.0) on success or (0, 0, 0, 0) if an untraced pixel had no valid neighbour.
-fn rl_atrous_tap(
-    entry:u32,
-    p:vec2<i32>,
-    center:vec4<f32>,
-    step_px:i32,
-    rad:i32,
-    sigma:f32,
-    ndot_min:f32,
-    clamp_firefly:bool,
-    has_center:bool,
+
+// Bilinear previous-frame history sample validated against co-planar geometry and roughness.
+fn rl_sample_history(
+    rp:vec3<f32>,
+    size:vec2<i32>,
+    o:vec3<f32>,
+    n:vec3<f32>,
+    alpha:f32,
+    plane_tol:f32,
+    alpha_tol:f32,
 )->vec4<f32> {
-    let a=rl_glossy.entries[entry*3u];
-    let b=rl_glossy.entries[entry*3u+1u];
+    if rp.z<=0.0 { return vec4<f32>(0.0); }
+    let f=rp.xy-vec2<f32>(0.5);
+    let bp=vec2<i32>(floor(f));
+    let fr=f-floor(f);
+    var sum_rgb=vec3<f32>(0.0);
+    var sum_n=0.0;
+    var sum_w=0.0;
+    for(var k=0u;k<4u;k+=1u) {
+        let off=vec2<i32>(i32(k&1u),i32(k>>1u));
+        let q=bp+off;
+        if any(q<vec2<i32>(0)) || any(q>=size) { continue; }
+        let bw=select(1.0-fr.x,fr.x,off.x!=0)*select(1.0-fr.y,fr.y,off.y!=0);
+        if bw<=1e-4 { continue; }
+        let hq=textureLoad(rl_glossy_hist,q,0);
+        if !(hq.a>0.0) { continue; }
+        let mq=textureLoad(rl_glossy_prev_meta,q,0);
+        let nq=rl_unpack_meta_n(mq.x);
+        if dot(n,nq)<0.88 { continue; }
+        let aq=rl_unpack_meta_alpha(mq.x);
+        if abs(aq-alpha)>alpha_tol { continue; }
+        let oq=bitcast<vec3<f32>>(mq.yzw);
+        let delta=oq-o;
+        let ndot=dot(n,nq);
+        let tol=plane_tol+0.30*length(delta)*sqrt(max(1.0-ndot*ndot,0.0));
+        if max(abs(dot(delta,n)),abs(dot(delta,nq)))>tol { continue; }
+        sum_rgb+=hq.rgb*bw;
+        sum_n+=hq.a*bw;
+        sum_w+=bw;
+    }
+    if sum_w<0.25 { return vec4<f32>(0.0); }
+    let inv_w=1.0/sum_w;
+    return vec4<f32>(sum_rgb*inv_w,sum_n*inv_w);
+}
+
+// Pass 2 (Virtual-Depth ReBLUR spatiotemporal accumulate):
+// Writes non-feedback temporal history to glossy_hist[wbank] and step-1 output to glossy_ping.
+struct RlTemporalOut { @location(0) ping:vec4<f32>, @location(1) hist:vec4<f32> };
+@fragment fn rl_atrous1_fs(point:RlCompositePoint)->RlTemporalOut {
+    let a=rl_glossy.entries[point.entry*3u];
+    let b=rl_glossy.entries[point.entry*3u+1u];
+    let c=rl_glossy.entries[point.entry*3u+2u];
+    let p=vec2<i32>(vec2<u32>(c.x&0xffffu,c.x>>16u));
+    let center=textureLoad(rl_glossy_raw,p,0);
+    if center.a==0.0 { return RlTemporalOut(vec4<f32>(0.0),vec4<f32>(0.0)); }
+    let missing=center.a<0.0;
+    let alpha=max(unpack2x16float(b.w&0xffffu).x,1e-4);
+    let rough=sqrt(alpha);
+    // Exact mirrors (rough < 0.05) trace one exact ray with zero directional variance: pass untouched.
+    if !missing && rough<0.05 {
+        return RlTemporalOut(center,vec4<f32>(center.rgb,1.0));
+    }
+
     let size=vec2<i32>(textureDimensions(rl_glossy_raw));
     let id=textureLoad(rl_primary_hit,p,0).x;
     let n=rl_oct_decode(b.x);
     let o=bitcast<vec3<f32>>(a.xyz);
     let footprint=max(unpack2x16float(a.w).x,1e-4);
-    let alpha=abs(center.a);
-    let inv2s2=0.5/(sigma*sigma);
+    let base_plane_tol=max(0.05,2.0*footprint);
     let inv_alpha=2.0/max(alpha,0.02);
-    let base_plane_tol=max(0.05,1.5*f32(step_px)*footprint);
-    var sum=select(vec3<f32>(0.0),center.rgb,has_center);
-    var wsum=select(0.0,1.0,has_center);
-    var top_rgb=select(vec3<f32>(0.0),center.rgb,has_center);
-    var top_luma=select(0.0,dot(max(center.rgb,vec3<f32>(0.0)),RL_LUMA),has_center);
-    var top_w=select(0.0,1.0,has_center);
-    for(var y=-rad;y<=rad;y+=1) {
-        for(var x=-rad;x<=rad;x+=1) {
-            if x==0 && y==0 {continue;}
-            let q=p+vec2<i32>(x,y)*step_px;
-            if any(q<vec2<i32>(0)) || any(q>=size) {continue;}
+
+    // 3x3 co-planar neighborhood: gathers per-channel mean/variance for temporal clipping,
+    // reconstructs checkerboard-skipped pixels, and catches isolated 1-pixel VNDF outliers.
+    var m1=select(vec3<f32>(0.0),center.rgb,!missing);
+    var m2=select(vec3<f32>(0.0),center.rgb*center.rgb,!missing);
+    var m_w=select(0.0,1.0,!missing);
+    var sp_sum=select(vec3<f32>(0.0),center.rgb,!missing);
+    var sp_w=select(0.0,1.0,!missing);
+    var nbr_rgb=vec3<f32>(0.0);
+    var nbr_w=0.0;
+    var ht_sum=select(0.0,max(center.a-1.0,0.0),!missing);
+    var ht_w=select(0.0,1.0,!missing);
+    var top_rgb=select(vec3<f32>(0.0),center.rgb,!missing);
+    var top_luma=select(0.0,dot(max(center.rgb,vec3<f32>(0.0)),RL_LUMA),!missing);
+    var top_w=select(0.0,1.0,!missing);
+
+    for(var y=-1;y<=1;y+=1) {
+        for(var x=-1;x<=1;x+=1) {
+            if x==0 && y==0 { continue; }
+            let q=p+vec2<i32>(x,y);
+            if any(q<vec2<i32>(0)) || any(q>=size) { continue; }
             let rq=textureLoad(rl_glossy_raw,q,0);
-            if !(rq.a>0.0) {continue;}
-            if textureLoad(rl_primary_hit,q,0).x!=id {continue;}
+            if !(rq.a>0.0) { continue; }
+            if textureLoad(rl_primary_hit,q,0).x!=id { continue; }
             let mq=textureLoad(rl_glossy_meta,q,0);
-            let nq=rl_oct_decode(mq.x);
+            let nq=rl_unpack_meta_n(mq.x);
             let ndot=dot(n,nq);
-            if ndot<ndot_min {continue;}
+            if ndot<0.85 { continue; }
+            let aq=rl_unpack_meta_alpha(mq.x);
             let oq=bitcast<vec3<f32>>(mq.yzw);
             let delta=oq-o;
             let plane_err=abs(dot(delta,n));
             let plane_tol=base_plane_tol+0.35*length(delta)*sqrt(max(1.0-ndot*ndot,0.0));
-            if plane_err>plane_tol {continue;}
+            if plane_err>plane_tol { continue; }
             let n2=ndot*ndot;
             let n4=n2*n2;
             let pr=plane_err/plane_tol;
-            let w=exp(-f32(x*x+y*y)*inv2s2-abs(rq.a-alpha)*inv_alpha-2.0*pr*pr)*n4*n4;
-            if clamp_firefly {
-                let l=dot(max(rq.rgb,vec3<f32>(0.0)),RL_LUMA);
-                if l>top_luma {top_luma=l;top_rgb=rq.rgb;top_w=w;}
-            }
-            sum+=rq.rgb*w;
-            wsum+=w;
+            let w=exp(-f32(x*x+y*y)*0.35-abs(aq-alpha)*inv_alpha-2.0*pr*pr)*n4*n4;
+            if w<=1e-4 { continue; }
+            m1+=rq.rgb*w;
+            m2+=rq.rgb*rq.rgb*w;
+            m_w+=w;
+            sp_sum+=rq.rgb*w;
+            sp_w+=w;
+            nbr_rgb+=rq.rgb*w;
+            nbr_w+=w;
+            ht_sum+=max(rq.a-1.0,0.0)*w;
+            ht_w+=w;
+            let l=dot(max(rq.rgb,vec3<f32>(0.0)),RL_LUMA);
+            if l>top_luma { top_luma=l; top_rgb=rq.rgb; top_w=w; }
         }
     }
+
     // Relaxed same-placement fallback for thin curved checkerboard-skipped pixels.
-    if !has_center && wsum<=1e-5 {
+    if missing && sp_w<=1e-5 {
         for(var y=-1;y<=1;y+=1) {
             for(var x=-1;x<=1;x+=1) {
-                if x==0 && y==0 {continue;}
-                let q=p+vec2<i32>(x,y)*step_px;
-                if any(q<vec2<i32>(0)) || any(q>=size) {continue;}
+                if x==0 && y==0 { continue; }
+                let q=p+vec2<i32>(x,y);
+                if any(q<vec2<i32>(0)) || any(q>=size) { continue; }
                 let rq=textureLoad(rl_glossy_raw,q,0);
-                if !(rq.a>0.0) || textureLoad(rl_primary_hit,q,0).x!=id {continue;}
+                if !(rq.a>0.0) || textureLoad(rl_primary_hit,q,0).x!=id { continue; }
                 let w=select(0.5,1.0,x==0 || y==0);
+                sp_sum+=rq.rgb*w;
+                sp_w+=w;
+                m1+=rq.rgb*w;
+                m2+=rq.rgb*rq.rgb*w;
+                m_w+=w;
+                ht_sum+=max(rq.a-1.0,0.0)*w;
+                ht_w+=w;
+            }
+        }
+    }
+    if sp_w<=1e-5 { return RlTemporalOut(vec4<f32>(0.0),vec4<f32>(0.0)); }
+
+    // Suppress isolated single-tap fireflies before temporal accumulation without dimming real highlights.
+    var sp_clean=sp_sum;
+    let rest_w=sp_w-top_w;
+    if rest_w>=2.5 && top_luma>1e-5 {
+        let rest_mean=max(dot(max(sp_sum-top_rgb*top_w,vec3<f32>(0.0)),RL_LUMA)/rest_w,0.0);
+        let cap=3.5*rest_mean;
+        if top_luma>cap && rest_mean>1e-5 {
+            sp_clean-=top_rgb*top_w*(1.0-cap/top_luma);
+        }
+    }
+    let spatial_rgb=sp_clean/sp_w;
+    let hit_t=select(max(center.a-1.0,0.0),ht_sum/max(ht_w,1e-5),missing);
+    let enc_t=min(hit_t+1.0,65000.0);
+
+    var cur_rgb=select(center.rgb,spatial_rgb,missing);
+    if !missing && nbr_w>=2.5 {
+        let c_luma=dot(max(cur_rgb,vec3<f32>(0.0)),RL_LUMA);
+        let n_luma=dot(max(nbr_rgb/nbr_w,vec3<f32>(0.0)),RL_LUMA);
+        let cap=4.0*n_luma+0.05;
+        if c_luma>cap && n_luma>1e-5 {
+            cur_rgb*=cap/c_luma;
+        }
+    }
+
+    // Virtual-Depth ReBLUR temporal reprojection:
+    // - Still camera: exact texel lock (zero bilinear blur, fast convergence to 16 frames).
+    // - Moving camera: virtual reflected-point parallax for glossy surfaces (rough < 0.30)
+    //   tracking flat puddles/floors with zero lag, falling back cleanly to surface reprojection
+    //   on curved silhouettes and rough lobes (rough >= 0.30).
+    let prev_valid=rl_composite_frame.params.z>0.5 && rl_composite_frame.flags.y==0u;
+    let still=rl_composite_frame.params.w>0.5;
+    let exp_ratio=rl_composite_frame.eye_exp.w;
+    let alpha_tol=max(0.08,alpha*0.6);
+    var hist=vec4<f32>(0.0);
+    var used_virtual=false;
+
+    if prev_valid {
+        if still {
+            let hq=textureLoad(rl_glossy_hist,p,0);
+            if hq.a>0.0 {
+                let mq=textureLoad(rl_glossy_prev_meta,p,0);
+                let nq=rl_unpack_meta_n(mq.x);
+                let aq=rl_unpack_meta_alpha(mq.x);
+                let oq=bitcast<vec3<f32>>(mq.yzw);
+                if dot(n,nq)>=0.90 && abs(aq-alpha)<=alpha_tol && abs(dot(oq-o,n))<=base_plane_tol {
+                    hist=hq;
+                    used_virtual=true;
+                }
+            }
+        } else {
+            let fsize=vec2<f32>(size);
+            if rough<0.30 && hit_t>0.05 {
+                let eye=rl_composite_frame.eye_exp.xyz;
+                let v_ray=o-eye;
+                let cam_dist=length(v_ray);
+                let v_dir=v_ray/max(cam_dist,1e-5);
+                let p_virt=eye+v_dir*(cam_dist+min(hit_t,500.0));
+                let rp_v=rl_reproject_px(p_virt,fsize);
+                hist=rl_sample_history(rp_v,size,o,n,alpha,base_plane_tol*1.5,alpha_tol);
+                used_virtual=hist.a>0.0;
+            }
+            if !(hist.a>0.0) {
+                let rp_s=rl_reproject_px(o,fsize);
+                hist=rl_sample_history(rp_s,size,o,n,alpha,base_plane_tol*1.5,alpha_tol);
+            }
+        }
+    }
+
+    var acc_rgb=cur_rgb;
+    var out_n=select(1.0,0.5,missing);
+    if hist.a>0.0 {
+        var h_rgb=hist.rgb*exp_ratio;
+        if m_w>=2.0 {
+            let mean_c=m1/m_w;
+            let var_c=max(m2/m_w-mean_c*mean_c,vec3<f32>(0.0));
+            let sig_c=sqrt(var_c);
+            let k_var=select(select(1.4,2.2,used_virtual),3.5,still);
+            let lo=max(mean_c-k_var*sig_c,vec3<f32>(0.0));
+            let hi=mean_c+k_var*sig_c+vec3<f32>(0.015);
+            h_rgb=clamp(h_rgb,lo,hi);
+        }
+        let max_n=select(select(6.0,10.0,used_virtual),16.0,still);
+        if missing {
+            out_n=min(hist.a+0.25,max_n);
+            let a_blend=max(1.0/(hist.a+2.0),select(0.18,0.08,still));
+            acc_rgb=mix(h_rgb,cur_rgb,a_blend);
+        } else {
+            out_n=min(hist.a+1.0,max_n);
+            let a_blend=max(1.0/out_n,select(0.14,0.06,still));
+            acc_rgb=mix(h_rgb,cur_rgb,a_blend);
+        }
+    }
+
+    // Output pure non-feedback temporal history to glossy_hist[wbank]; blend step-1 3x3 only for
+    // cold/young pixels (or very rough checkerboard surfaces) so settled glossy lobes keep full
+    // temporal sharpness without overwriting acc_rgb.
+    let cold_mix=clamp(1.0-(out_n-1.0)/6.0,0.0,1.0);
+    let rough_mix=smoothstep(0.24,0.36,rough)*0.45;
+    let sp_blend=max(cold_mix*0.60,rough_mix);
+    let ping_rgb=select(acc_rgb,mix(acc_rgb,spatial_rgb,sp_blend),rough>=0.07 || missing);
+    return RlTemporalOut(vec4<f32>(ping_rgb,enc_t),vec4<f32>(acc_rgb,max(out_n,0.5)));
+}
+
+// Pass 3: hit-distance- and roughness-scaled edge-aware à-trous + additive HDR composite.
+// Contact reflections (small hit_t) shrink lobe_px -> 0 and stay razor-sharp; satin lobes
+// (rough < 0.24) use a dense hole-free 5x5 kernel (step_px = 1, zero nailbed grid dots on
+// reflected point bulbs); rough lobes (rough >= 0.24) expand cleanly at step_px = 2.
+@fragment fn rl_filter_fs(point:RlCompositePoint)->@location(0) vec4<f32> {
+    let a=rl_glossy.entries[point.entry*3u];
+    let b=rl_glossy.entries[point.entry*3u+1u];
+    let c=rl_glossy.entries[point.entry*3u+2u];
+    let p=vec2<i32>(vec2<u32>(c.x&0xffffu,c.x>>16u));
+    let reflectance=textureLoad(rl_reflectance,p,0);
+    if !(reflectance.a>0.0) { return vec4<f32>(0.0); }
+    let center=textureLoad(rl_glossy_raw,p,0);
+    if !(center.a>0.0) { return vec4<f32>(0.0); }
+
+    let alpha=max(unpack2x16float(b.w&0xffffu).x,1e-4);
+    let rough=sqrt(alpha);
+    let hit_t=max(center.a-1.0,0.0);
+    let footprint=max(unpack2x16float(a.w).x,1e-4);
+    // Physical reflection lobe projection in screen pixels (NRD ReBLUR hit-distance scaling).
+    let lobe_px=clamp(alpha*hit_t/footprint,0.0,14.0);
+    var rgb=center.rgb;
+
+    if rough>=0.07 && lobe_px>=0.70 {
+        let size=vec2<i32>(textureDimensions(rl_glossy_raw));
+        let id=textureLoad(rl_primary_hit,p,0).x;
+        let n=rl_oct_decode(b.x);
+        let o=bitcast<vec3<f32>>(a.xyz);
+        let step_px=select(1,2,rough>=0.24 && lobe_px>=3.0);
+        let rad=select(1,2,lobe_px>=1.6);
+        let sigma=clamp(lobe_px*0.42,0.75,2.15);
+        let inv2s2=0.5/(sigma*sigma);
+        let inv_alpha=2.0/max(alpha,0.02);
+        let base_plane_tol=max(0.05,1.5*f32(step_px)*footprint);
+        let inv_ht=0.35/max(hit_t*0.5+0.5,0.5);
+
+        var sum=center.rgb;
+        var wsum=1.0;
+        for(var y=-rad;y<=rad;y+=1) {
+            for(var x=-rad;x<=rad;x+=1) {
+                if x==0 && y==0 { continue; }
+                let q=p+vec2<i32>(x,y)*step_px;
+                if any(q<vec2<i32>(0)) || any(q>=size) { continue; }
+                let rq=textureLoad(rl_glossy_raw,q,0);
+                if !(rq.a>0.0) { continue; }
+                if textureLoad(rl_primary_hit,q,0).x!=id { continue; }
+                let mq=textureLoad(rl_glossy_meta,q,0);
+                let nq=rl_unpack_meta_n(mq.x);
+                let ndot=dot(n,nq);
+                if ndot<0.86 { continue; }
+                let aq=rl_unpack_meta_alpha(mq.x);
+                let oq=bitcast<vec3<f32>>(mq.yzw);
+                let delta=oq-o;
+                let plane_err=abs(dot(delta,n));
+                let plane_tol=base_plane_tol+0.35*length(delta)*sqrt(max(1.0-ndot*ndot,0.0));
+                if plane_err>plane_tol { continue; }
+                let ht_q=max(rq.a-1.0,0.0);
+                let n2=ndot*ndot;
+                let n4=n2*n2;
+                let pr=plane_err/plane_tol;
+                let w=exp(-f32(x*x+y*y)*inv2s2-abs(aq-alpha)*inv_alpha-2.0*pr*pr-abs(ht_q-hit_t)*inv_ht)*n4*n4;
+                if w<=1e-5 { continue; }
                 sum+=rq.rgb*w;
                 wsum+=w;
             }
         }
-        if wsum<=1e-5 {return vec4<f32>(0.0);}
-        return vec4<f32>(sum/wsum,1.0);
-    }
-    if wsum<=1e-5 {return vec4<f32>(0.0);}
-    // Suppress a single stray firefly tap from splattering across the filter footprint while
-    // leaving genuine multi-pixel bright reflections (bars, rings, area lights) untouched.
-    if clamp_firefly {
-        let rest_w=wsum-top_w;
-        if rest_w>=3.0 && top_luma>1e-5 {
-            let rest_mean=max(dot(max(sum-top_rgb*top_w,vec3<f32>(0.0)),RL_LUMA)/rest_w,0.0);
-            let cap=3.5*rest_mean;
-            if top_luma>cap && rest_mean>1e-5 {
-                sum-=top_rgb*top_w*(1.0-cap/top_luma);
-            }
-        }
-    }
-    return vec4<f32>(sum/wsum,1.0);
-}
-// Pass 2 of the denoised composite (à-trous step 1): 3x3..5x5 edge-aware filter + firefly clamp
-// into scratch ping target. Mirrors (rough < 0.08) pass through unmodified.
-@fragment fn rl_atrous1_fs(point:RlCompositePoint)->@location(0) vec4<f32> {
-    let c=rl_glossy.entries[point.entry*3u+2u];
-    let p=vec2<i32>(vec2<u32>(c.x&0xffffu,c.x>>16u));
-    let center=textureLoad(rl_glossy_raw,p,0);
-    if center.a==0.0 {return vec4<f32>(0.0);}
-    let missing=center.a<0.0;
-    let alpha=abs(center.a);
-    let rough=sqrt(max(alpha,0.0));
-    if !missing && rough<0.08 {
-        return center;
-    }
-    let rad=select(1,2,rough>=0.14 || missing);
-    let sigma=select(
-        mix(0.65,1.15,clamp((rough-0.08)/0.06,0.0,1.0)),
-        mix(1.25,1.95,clamp((rough-0.14)/0.26,0.0,1.0)),
-        rough>=0.14 || missing
-    );
-    let filtered=rl_atrous_tap(point.entry,p,center,1,rad,sigma,0.85,true,!missing);
-    if filtered.a<=0.0 {return vec4<f32>(0.0,0.0,0.0,-alpha);}
-    return vec4<f32>(filtered.rgb,alpha);
-}
-// Pass 3 of the denoised composite (à-trous step 3 + additive HDR composite): expands rough-glossy
-// support to 15x15 effective pixels for rough >= 0.16 (suppressing residual motion noise when TR1's
-// glossy history window shortens), while leaving sharp/satin glossy reflections untouched.
-@fragment fn rl_filter_fs(point:RlCompositePoint)->@location(0) vec4<f32> {
-    let c=rl_glossy.entries[point.entry*3u+2u];
-    let p=vec2<i32>(vec2<u32>(c.x&0xffffu,c.x>>16u));
-    let reflectance=textureLoad(rl_reflectance,p,0);
-    if !(reflectance.a>0.0) {return vec4<f32>(0.0);}
-    let center=textureLoad(rl_glossy_raw,p,0);
-    if center.a==0.0 {return vec4<f32>(0.0);}
-    let missing=center.a<0.0;
-    let alpha=abs(center.a);
-    let rough=sqrt(max(alpha,0.0));
-    var rgb=center.rgb;
-    if rough>=0.16 || missing {
-        let sigma=mix(0.85,2.05,clamp((rough-0.16)/0.24,0.0,1.0));
-        let filtered=rl_atrous_tap(point.entry,p,center,3,2,sigma,0.88,false,!missing);
-        if filtered.a<=0.0 {return vec4<f32>(0.0);}
-        rgb=filtered.rgb;
+        rgb=sum/wsum;
     }
     return vec4<f32>(reflectance.a*reflectance.rgb*rgb,0.0);
 }
