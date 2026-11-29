@@ -281,14 +281,16 @@ fn sigma_temporal(
                 let pen_h = h_pen / wsum;
                 var n_h = h_n / wsum;
 
-                let still = sigma.flags.z != 0u;
-                let k_var = select(1.35, 2.25, still);
-                let pad = select(0.05, 0.07, still);
+                let still = (sigma.flags.z & 1u) != 0u;
+                let has_movers = (sigma.flags.z & 2u) != 0u;
+                let k_var = select(select(1.85, 1.35, has_movers), 2.25, still);
+                let pad = select(select(0.10, 0.05, has_movers), 0.07, still);
                 let lo = clamp(mean3 - k_var * std3 - pad, 0.0, 1.0);
                 let hi = clamp(mean3 + k_var * std3 + pad, 0.0, 1.0);
                 let vis_clamped = clamp(vis_h, lo, hi);
                 let jump = abs(vis_h - vis_clamped);
-                if jump > 0.14 {
+                let jump_thresh = select(0.28, 0.14, has_movers);
+                if jump > jump_thresh {
                     n_h = min(n_h, 1.5);
                 }
                 let max_n = select(12.0, 24.0, still);
@@ -308,8 +310,12 @@ fn sigma_temporal(
         }
     }
 
+    // Pure non-feedback temporal history goes to sigma_hist_out; freshly disoccluded mixed-tile
+    // pixels pre-blend with co-planar 3x3 mean in sigma_ping_out so frame-1 motion never flashes
+    // raw 1-SPP binary white/black shadow speckles.
+    let vis_ping = select(vis_acc, mix(vis_acc, mean3, 0.65), hist_n <= 1.5 && std3 > 0.01);
     textureStore(sigma_hist_out, p, vec4<f32>(vis_acc, pen_acc, hist_n, min(cam_dist, 60000.0)));
-    textureStore(sigma_ping_out, p, vec4<f32>(vis_acc, pen_acc, std3, hist_n));
+    textureStore(sigma_ping_out, p, vec4<f32>(vis_ping, pen_acc, std3, hist_n));
 }
 
 fn sigma_spatial_step(
@@ -399,7 +405,7 @@ fn sigma_filter_1(
         if center.y >= 0.0 {
             needs = center.y >= 0.45
                 || (center.x > 0.004 && center.x < 0.996)
-                || (center.w < 4.5 && center.z > 0.02);
+                || (center.w < 4.5 && (center.z > 0.005 || center.y >= 0.25));
             if needs {
                 atomicOr(&sigma_wg_active, 1u);
             }

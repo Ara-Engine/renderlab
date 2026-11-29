@@ -59,72 +59,83 @@ fn rl_rdi_direct_diffuse_impl(n:vec3<f32>)->vec3<f32> {
 }
 fn rl_rdi_direct_specular_impl(input:SurfaceInput, n:vec3<f32>, v:vec3<f32>, base:vec3<f32>, metal:f32, rough:f32)->vec3<f32> {
     if !rl_rdi_valid || !rl_term(RL_TERM_LIGHTS) { return vec3<f32>(0.0); }
-    // Matte dielectrics (f0=0.04, rough >= 0.55) reuse the denoised ReSTIR DI irradiance &
-    // dominant direction with zero extra shadow rays.
-    if rough>=0.55 && metal<0.05 {
+    // Matte & semi-rough dielectrics (f0=0.04, rough >= 0.45) reuse the denoised ReSTIR DI
+    // irradiance & dominant direction with zero extra light loop and zero shadow rays.
+    if rough>=0.45 && metal<0.05 {
         let ndl=max(dot(n,rl_rdi_dir),0.15);
         return min(rl_rdi_irrad*(brdf_specular(n,v,rl_rdi_dir,base,metal,rough)/ndl),vec3<f32>(65504.0));
     }
+    // Glossy & metallic surfaces: evaluate unshadowed lights exactly, trace deterministic
+    // visibility for up to the 3 strongest shadowed specular highlights (zero 1-SPP RIS
+    // fireflies on multi-light scenes!), and modulate the dim multi-light tail by the
+    // denoised ReSTIR DI visibility ratio.
     let total=rl_light_total();
     var spec_out=vec3<f32>(0.0);
-    var w_sum=0.0;
+    var tail_spec=vec3<f32>(0.0);
+    var unocc_diff_l=0.0;
     var top0_i=0xffffffffu; var top0_w=0.0; var top0_spec=vec3<f32>(0.0); var top0_s:LightSample;
     var top1_i=0xffffffffu; var top1_w=0.0; var top1_spec=vec3<f32>(0.0); var top1_s:LightSample;
-    var ris_i=0xffffffffu; var ris_w=0.0; var ris_spec=vec3<f32>(0.0); var ris_s:LightSample;
-    let frame=rl_light_frame.info.z;
-    let px=vec2<u32>(bitcast<u32>(input.receiver.pixel.x),bitcast<u32>(input.receiver.pixel.y));
-    let h0=rl_rdi_hash((px.x*0x9e3779b1u)^(px.y*0x85ebca6bu)^(frame*0xc2b2ae35u));
-    let h1=rl_rdi_hash(h0^0x517cc1b7u);
-    let h2=rl_rdi_hash(h1^0x27d4eb2fu);
-    var u_sel=f32(h0&0xffffu)*(1.0/65536.0);
-    let u_disk=vec2<f32>(f32(h1&0xffffu)*(1.0/65536.0),f32(h2&0xffffu)*(1.0/65536.0));
+    var top2_i=0xffffffffu; var top2_w=0.0; var top2_spec=vec3<f32>(0.0); var top2_s:LightSample;
 
     for(var i=0u;i<total;i+=1u) {
         let idx=rl_light_index(i);
         if idx>=lighting.count || lights[idx].kind.x==0u { continue; }
         let s=light_sample_untinted(i,input);
-        if s.attenuation==0.0 || dot(n,s.direction)<=0.0 { continue; }
+        let nl=dot(n,s.direction);
+        if s.attenuation==0.0 || nl<=0.0 { continue; }
         let resp=brdf_specular(n,v,s.direction,base,metal,rough);
         let c=exposed_product(s.intensity,resp*s.attenuation);
         let w=dot(c,vec3<f32>(0.2126,0.7152,0.0722));
-        if w<=1e-6 { continue; }
         if lights[idx].kind.w==0u || !rl_term(RL_TERM_SHADOWS) {
-            spec_out=min(spec_out+c,vec3<f32>(65504.0));
+            if w>1e-6 { spec_out=min(spec_out+c,vec3<f32>(65504.0)); }
             continue;
         }
-        w_sum+=w;
+        let d_irrad=exposed_product(s.intensity,vec3<f32>(s.attenuation*nl));
+        unocc_diff_l+=dot(d_irrad,vec3<f32>(0.2126,0.7152,0.0722));
+        if w<=1e-6 { continue; }
         if w>top0_w {
+            if top2_i!=0xffffffffu { tail_spec+=top2_spec; }
+            top2_i=top1_i; top2_w=top1_w; top2_spec=top1_spec; top2_s=top1_s;
             top1_i=top0_i; top1_w=top0_w; top1_spec=top0_spec; top1_s=top0_s;
             top0_i=idx; top0_w=w; top0_spec=c; top0_s=s;
         } else if w>top1_w {
+            if top2_i!=0xffffffffu { tail_spec+=top2_spec; }
+            top2_i=top1_i; top2_w=top1_w; top2_spec=top1_spec; top2_s=top1_s;
             top1_i=idx; top1_w=w; top1_spec=c; top1_s=s;
-        }
-        let prob=w/max(w_sum,1e-30);
-        if u_sel<prob {
-            ris_i=idx; ris_w=w; ris_spec=c; ris_s=s;
-            u_sel=u_sel/max(prob,1e-7);
+        } else if w>top2_w {
+            if top2_i!=0xffffffffu { tail_spec+=top2_spec; }
+            top2_i=idx; top2_w=w; top2_spec=c; top2_s=s;
         } else {
-            u_sel=(u_sel-prob)/max(1.0-prob,1e-7);
+            tail_spec+=c;
         }
     }
 
-    if w_sum<=1e-5 { return spec_out; }
-    // Sharp glossy/mirror surfaces (gold sphere, wet puddle): directly test the 1-2 dominant
-    // specular lights when they carry >=85% of total specular energy (zero highlight flicker).
-    if rough<0.30 && top0_i!=0xffffffffu && (top0_w+top1_w)>=0.85*w_sum {
-        let v0=rl_rdi_spec_vis(input,top0_s,u_disk);
+    // Deterministic center-of-source ray for crisp, noise-free specular highlights on glossy/metal.
+    let u_center=vec2<f32>(0.0,0.0);
+    if top0_i!=0xffffffffu {
+        let v0=rl_rdi_spec_vis(input,top0_s,u_center);
         spec_out=min(spec_out+top0_spec*v0,vec3<f32>(65504.0));
-        if top1_i!=0xffffffffu && top1_w>0.03*top0_w {
-            let u_disk2=fract(u_disk+vec2<f32>(0.381966,0.618034));
-            let v1=rl_rdi_spec_vis(input,top1_s,u_disk2);
-            spec_out=min(spec_out+top1_spec*v1,vec3<f32>(65504.0));
+        if top1_i!=0xffffffffu {
+            if top1_w>0.03*top0_w {
+                let v1=rl_rdi_spec_vis(input,top1_s,u_center);
+                spec_out=min(spec_out+top1_spec*v1,vec3<f32>(65504.0));
+            } else {
+                tail_spec+=top1_spec;
+            }
         }
-        return spec_out;
+        if top2_i!=0xffffffffu {
+            if top2_w>0.06*top0_w && (rough<0.32 || metal>=0.5) {
+                let v2=rl_rdi_spec_vis(input,top2_s,u_center);
+                spec_out=min(spec_out+top2_spec*v2,vec3<f32>(65504.0));
+            } else {
+                tail_spec+=top2_spec;
+            }
+        }
     }
-    if ris_i!=0xffffffffu && ris_w>0.0 {
-        let vis=rl_rdi_spec_vis(input,ris_s,u_disk);
-        let weight=min(w_sum/max(ris_w,1e-30),8.0);
-        spec_out=min(spec_out+ris_spec*(vis*weight),vec3<f32>(65504.0));
+    if any(tail_spec>vec3<f32>(1e-6)) {
+        let rdi_l=dot(max(rl_rdi_irrad,vec3<f32>(0.0)),vec3<f32>(0.2126,0.7152,0.0722));
+        let vis_est=clamp(rdi_l/max(unocc_diff_l,1e-4),0.0,1.0);
+        spec_out=min(spec_out+tail_spec*vis_est,vec3<f32>(65504.0));
     }
     return spec_out;
 }
@@ -349,7 +360,8 @@ fn fg_touch(slot:u32) {
 //   39: previous pixel angle (radians)
 //   40: GPU-persistent previous estimator mode
 //   41: previous frame exposure (f32 bits)
-const FG_STATE_HEAD:u32=42u;
+//   42..46: per-light moved/geometry-changed bitmask (up to 128 lights)
+const FG_STATE_HEAD:u32=46u;
 fn fg_recently_changed()->bool { return (fg_state[0]&1u)!=0u; }
 fn fg_emitter_moved()->bool { return (fg_state[0]&2u)!=0u; }
 fn fg_camera_still()->bool { return (fg_state[0]&8u)!=0u; }

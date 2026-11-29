@@ -274,13 +274,15 @@ struct RlTemporalOut { @location(0) ping:vec4<f32>, @location(1) hist:vec4<f32> 
     }
     if sp_w<=1e-5 { return RlTemporalOut(vec4<f32>(0.0),vec4<f32>(0.0)); }
 
-    // Suppress isolated single-tap fireflies before temporal accumulation without dimming real highlights.
+    // Suppress isolated single-tap fireflies before temporal accumulation (including on dark
+    // shadowed surfaces where rest_mean / n_luma == 0!). Near-mirrors (rough < 0.08) keep true
+    // pinpoint specular highlights untouched.
     var sp_clean=sp_sum;
     let rest_w=sp_w-top_w;
-    if rest_w>=2.5 && top_luma>1e-5 {
+    if rough>=0.08 && rest_w>=2.5 && top_luma>1e-5 {
         let rest_mean=max(dot(max(sp_sum-top_rgb*top_w,vec3<f32>(0.0)),RL_LUMA)/rest_w,0.0);
-        let cap=3.5*rest_mean;
-        if top_luma>cap && rest_mean>1e-5 {
+        let cap=3.5*rest_mean+0.06;
+        if top_luma>cap {
             sp_clean-=top_rgb*top_w*(1.0-cap/top_luma);
         }
     }
@@ -289,11 +291,11 @@ struct RlTemporalOut { @location(0) ping:vec4<f32>, @location(1) hist:vec4<f32> 
     let enc_t=min(hit_t+1.0,65000.0);
 
     var cur_rgb=select(center.rgb,spatial_rgb,missing);
-    if !missing && nbr_w>=2.5 {
+    if !missing && rough>=0.08 && nbr_w>=2.5 {
         let c_luma=dot(max(cur_rgb,vec3<f32>(0.0)),RL_LUMA);
         let n_luma=dot(max(nbr_rgb/nbr_w,vec3<f32>(0.0)),RL_LUMA);
-        let cap=4.0*n_luma+0.05;
-        if c_luma>cap && n_luma>1e-5 {
+        let cap=3.5*n_luma+0.06;
+        if c_luma>cap {
             cur_rgb*=cap/c_luma;
         }
     }
@@ -303,7 +305,11 @@ struct RlTemporalOut { @location(0) ping:vec4<f32>, @location(1) hist:vec4<f32> 
     // - Moving camera: virtual reflected-point parallax for glossy surfaces (rough < 0.30)
     //   tracking flat puddles/floors with zero lag, falling back cleanly to surface reprojection
     //   on curved silhouettes and rough lobes (rough >= 0.30).
-    let prev_valid=rl_composite_frame.params.z>0.5 && rl_composite_frame.flags.y==0u;
+    // - Animated movers (flags.y bit 0) tighten the 3x3 Salvi variance clip & snap history on
+    //   reflection jumps rather than nuking temporal accumulation across static reflections.
+    let prev_valid=rl_composite_frame.params.z>0.5;
+    let has_movers=(rl_composite_frame.flags.y&1u)!=0u;
+    let emitter_moved=(rl_composite_frame.flags.y&2u)!=0u;
     let still=rl_composite_frame.params.w>0.5;
     let exp_ratio=rl_composite_frame.eye_exp.w;
     let alpha_tol=max(0.08,alpha*0.6);
@@ -345,42 +351,60 @@ struct RlTemporalOut { @location(0) ping:vec4<f32>, @location(1) hist:vec4<f32> 
     var acc_rgb=cur_rgb;
     var out_n=select(1.0,0.5,missing);
     if hist.a>0.0 {
-        var h_rgb=hist.rgb*exp_ratio;
+        let h_raw=hist.rgb*exp_ratio;
+        var h_rgb=h_raw;
+        var h_n=hist.a;
         if m_w>=2.0 {
             let mean_c=m1/m_w;
             let var_c=max(m2/m_w-mean_c*mean_c,vec3<f32>(0.0));
             let sig_c=sqrt(var_c);
-            let k_var=select(select(1.4,2.2,used_virtual),3.5,still);
+            var k_var=select(select(2.2,2.6,used_virtual),3.2,still);
+            if has_movers { k_var=min(k_var,select(2.0,2.4,still)); }
+            if emitter_moved { k_var=1.2; }
             let lo=max(mean_c-k_var*sig_c,vec3<f32>(0.0));
             let hi=mean_c+k_var*sig_c+vec3<f32>(0.015);
-            h_rgb=clamp(h_rgb,lo,hi);
+            h_rgb=clamp(h_raw,lo,hi);
+            // Snap history length when a moving reflected object or emitter enters/leaves this
+            // pixel (zero ghost trails), without thrashing history during static-world panning.
+            let raw_l=dot(max(h_raw,vec3<f32>(0.0)),RL_LUMA);
+            let clp_l=dot(max(h_rgb,vec3<f32>(0.0)),RL_LUMA);
+            let snap_jump=select(
+                abs(raw_l-clp_l)>0.65*max(raw_l,clp_l)+0.25,
+                abs(raw_l-clp_l)>0.30*max(raw_l,clp_l)+0.05,
+                has_movers || emitter_moved,
+            );
+            if snap_jump {
+                h_n=min(h_n,2.0);
+            }
         }
-        let max_n=select(select(6.0,10.0,used_virtual),16.0,still);
+        let base_max_n=select(select(10.0,12.0,used_virtual),16.0,still);
+        let max_n=select(base_max_n,min(base_max_n,6.0),emitter_moved);
+        let min_a=select(select(0.10,0.06,still),0.35,emitter_moved);
         if missing {
-            out_n=min(hist.a+0.25,max_n);
-            let a_blend=max(1.0/(hist.a+2.0),select(0.18,0.08,still));
+            out_n=min(h_n+0.25,max_n);
+            let a_blend=max(1.0/(h_n+2.0),min_a);
             acc_rgb=mix(h_rgb,cur_rgb,a_blend);
         } else {
-            out_n=min(hist.a+1.0,max_n);
-            let a_blend=max(1.0/out_n,select(0.14,0.06,still));
+            out_n=min(h_n+1.0,max_n);
+            let a_blend=max(1.0/out_n,min_a);
             acc_rgb=mix(h_rgb,cur_rgb,a_blend);
         }
     }
 
-    // Output pure non-feedback temporal history to glossy_hist[wbank]; blend step-1 3x3 only for
-    // cold/young pixels (or very rough checkerboard surfaces) so settled glossy lobes keep full
-    // temporal sharpness without overwriting acc_rgb.
-    let cold_mix=clamp(1.0-(out_n-1.0)/6.0,0.0,1.0);
-    let rough_mix=smoothstep(0.24,0.36,rough)*0.45;
-    let sp_blend=max(cold_mix*0.60,rough_mix);
+    // Output pure non-feedback temporal history to glossy_hist[wbank]; blend step-1 3x3 strongly
+    // on cold/disoccluded pixels so freshly revealed glossy surfaces never flash 1-SPP noise.
+    let cold_mix=clamp(1.0-(out_n-1.0)/4.0,0.0,1.0);
+    let rough_mix=smoothstep(0.18,0.34,rough)*0.40;
+    let sp_blend=max(cold_mix*0.90,rough_mix);
     let ping_rgb=select(acc_rgb,mix(acc_rgb,spatial_rgb,sp_blend),rough>=0.07 || missing);
     return RlTemporalOut(vec4<f32>(ping_rgb,enc_t),vec4<f32>(acc_rgb,max(out_n,0.5)));
 }
 
 // Pass 3: hit-distance- and roughness-scaled edge-aware à-trous + additive HDR composite.
 // Contact reflections (small hit_t) shrink lobe_px -> 0 and stay razor-sharp; satin lobes
-// (rough < 0.24) use a dense hole-free 5x5 kernel (step_px = 1, zero nailbed grid dots on
-// reflected point bulbs); rough lobes (rough >= 0.24) expand cleanly at step_px = 2.
+// (rough < 0.32, including curved spheres) use a dense hole-free 5x5 kernel (step_px = 1,
+// zero nailbed grid dots and zero skipped adjacent curved normals); very rough lobes
+// (rough >= 0.32) expand cleanly at step_px = 2 after step-1 pre-filtering.
 @fragment fn rl_filter_fs(point:RlCompositePoint)->@location(0) vec4<f32> {
     let a=rl_glossy.entries[point.entry*3u];
     let b=rl_glossy.entries[point.entry*3u+1u];
@@ -399,14 +423,14 @@ struct RlTemporalOut { @location(0) ping:vec4<f32>, @location(1) hist:vec4<f32> 
     let lobe_px=clamp(alpha*hit_t/footprint,0.0,14.0);
     var rgb=center.rgb;
 
-    if rough>=0.07 && lobe_px>=0.70 {
+    if rough>=0.07 && lobe_px>=0.65 {
         let size=vec2<i32>(textureDimensions(rl_glossy_raw));
         let id=textureLoad(rl_primary_hit,p,0).x;
         let n=rl_oct_decode(b.x);
         let o=bitcast<vec3<f32>>(a.xyz);
-        let step_px=select(1,2,rough>=0.24 && lobe_px>=3.0);
-        let rad=select(1,2,lobe_px>=1.6);
-        let sigma=clamp(lobe_px*0.42,0.75,2.15);
+        let step_px=select(1,2,rough>=0.32 && lobe_px>=4.0);
+        let rad=select(1,2,lobe_px>=1.5);
+        let sigma=clamp(lobe_px*0.45,0.85,2.25);
         let inv2s2=0.5/(sigma*sigma);
         let inv_alpha=2.0/max(alpha,0.02);
         let base_plane_tol=max(0.05,1.5*f32(step_px)*footprint);
@@ -425,18 +449,18 @@ struct RlTemporalOut { @location(0) ping:vec4<f32>, @location(1) hist:vec4<f32> 
                 let mq=textureLoad(rl_glossy_meta,q,0);
                 let nq=rl_unpack_meta_n(mq.x);
                 let ndot=dot(n,nq);
-                if ndot<0.86 { continue; }
+                if ndot<0.78 { continue; }
                 let aq=rl_unpack_meta_alpha(mq.x);
                 let oq=bitcast<vec3<f32>>(mq.yzw);
                 let delta=oq-o;
                 let plane_err=abs(dot(delta,n));
-                let plane_tol=base_plane_tol+0.35*length(delta)*sqrt(max(1.0-ndot*ndot,0.0));
+                let plane_tol=base_plane_tol+0.40*length(delta)*sqrt(max(1.0-ndot*ndot,0.0));
                 if plane_err>plane_tol { continue; }
                 let ht_q=max(rq.a-1.0,0.0);
                 let n2=ndot*ndot;
                 let n4=n2*n2;
                 let pr=plane_err/plane_tol;
-                let w=exp(-f32(x*x+y*y)*inv2s2-abs(aq-alpha)*inv_alpha-2.0*pr*pr-abs(ht_q-hit_t)*inv_ht)*n4*n4;
+                let w=exp(-f32(x*x+y*y)*inv2s2-abs(aq-alpha)*inv_alpha-2.0*pr*pr-abs(ht_q-hit_t)*inv_ht)*n4;
                 if w<=1e-5 { continue; }
                 sum+=rq.rgb*w;
                 wsum+=w;

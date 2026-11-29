@@ -644,7 +644,8 @@ impl Renderer {
             .as_ref()
             .is_some_and(|s| s.plan.reset)
             || self.gi.global_relight();
-        let scene_changed = self.gi.recently_changed() || self.gi.emitter_moved();
+        let has_movers = self.gi.recently_changed();
+        let emitter_moved = self.gi.emitter_moved();
         let current_exposure = self.lighting.pending.exposure;
         let lone = self.view.reflections.frame_words()[2];
         let frames = self.frames as u32;
@@ -697,7 +698,7 @@ impl Renderer {
         comp[22] = (if prev.is_some() { 1.0f32 } else { 0.0f32 }).to_bits();
         comp[23] = (if camera_still { 1.0f32 } else { 0.0f32 }).to_bits();
         comp[24] = pass.hist_frame;
-        comp[25] = u32::from(scene_changed);
+        comp[25] = u32::from(has_movers) | (u32::from(emitter_moved) << 1);
         comp[26] = pass.size[0];
         comp[27] = pass.size[1];
         let comp_bytes: Vec<u8> = comp.iter().flat_map(|w| w.to_ne_bytes()).collect();

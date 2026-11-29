@@ -456,7 +456,7 @@ pub(crate) fn pass_block(composed: Composed) -> Composed {
 /// (w = 0). The inline trace and its hit shading after the gate are then dead code, which the
 /// compiler drops: their registers were most of the shading kernel's reflection cost.
 const PASS_GATE_LISTED: &str = "    if RL_PASS && RL_DEFERRED_PROGRAM {
-        let skip=RL_PASS_CHECKER && rough>=0.25 && (((pixel.x^pixel.y^(rl_pass_frame.x&1u))&1u)!=0u);
+        let skip=RL_PASS_CHECKER && rough>=0.28 && (((pixel.x^pixel.y^(rl_pass_frame.x&1u))&1u)!=0u);
         let ok=skip || rl_any_stratum(count,radial,rotation,basis,local_v,v,alpha,side);
         if skip {count=0u;}
         if ok && rl_room_reserve(count,traced,lobe.weight) {

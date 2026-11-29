@@ -281,6 +281,7 @@ impl Renderer {
         let sun_u = up.cross(sun_dir).normalize();
         let sun_v = sun_dir.cross(sun_u).normalize();
 
+        let has_movers = self.gi.recently_changed();
         let Some(sigma) = self
             .view
             .primary
@@ -349,7 +350,7 @@ impl Renderer {
         // flags
         words[36] = sigma.hist_frame;
         words[37] = u32::from(prev_valid);
-        words[38] = u32::from(camera_still);
+        words[38] = u32::from(camera_still) | (u32::from(has_movers) << 1);
         words[39] = u32::from(reset || sun_turned);
 
         let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_ne_bytes()).collect();

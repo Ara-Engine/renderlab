@@ -29,7 +29,16 @@ const RDI_TAU:f32=6.283185307179586;
 fn rdi_local_lights_changed()->bool { return (fg_state[0]&64u)!=0u; }
 fn rdi_has_local_lights()->bool { return (fg_state[0]&128u)!=0u; }
 fn rdi_is_wide()->bool { return (fg_state[0]&256u)!=0u; }
+fn rdi_local_intensity_changed()->bool { return (fg_state[0]&512u)!=0u; }
 fn rdi_has_emitters()->bool { return fg_direct_allowed() && gi_word(GI_H_EMITTER_COUNT)>0u; }
+fn rdi_light_moved(light_id:u32, is_emissive:bool)->bool {
+    if light_id==RDI_EMPTY { return false; }
+    if is_emissive { return fg_emitter_moved(); }
+    if light_id<128u {
+        return (fg_state[42u+(light_id>>5u)]&(1u<<(light_id&31u)))!=0u;
+    }
+    return rdi_local_lights_changed();
+}
 
 fn rdi_local_fade(word:u32, visibility:f32)->f32 {
     let fade=word>>24u;
@@ -416,121 +425,15 @@ var<workgroup> rdi_wg_rays:atomic<u32>;
             let n_cluster=rl_light_total();
             let n_emit=select(0u,gi_word(GI_H_EMITTER_COUNT),rdi_has_emitters());
 
-            var unsh_irrad=vec3<f32>(0.0);
-            var unsh_dir_sum=vec3<f32>(0.0);
-
-            var win_id=RDI_EMPTY;
-            var win_emit=false;
-            var win_phat=0.0;
-            var w_sum=0.0;
-            var u_sel=rnd.x;
-
-            // 1) Analytical local lights (point & spot, skipping directional sun kind.x == 0u).
-            if n_cluster>0u {
-                let exact_unsh=n_cluster<=32u;
-                if n_cluster<=24u {
-                    for(var i=0u;i<n_cluster;i+=1u) {
-                        let idx=rl_light_index(i);
-                        if idx>=lighting.count { continue; }
-                        let light=lights[idx];
-                        if light.kind.x==0u { continue; }
-                        let ev=rdi_eval_analytical(idx,s.world,s.shading);
-                        if ev.p_hat<=0.0 { continue; }
-                        if exact_unsh && light.kind.w==0u {
-                            unsh_irrad+=ev.irrad_exp;
-                            unsh_dir_sum+=ev.dir*ev.p_hat;
-                            continue;
-                        }
-                        w_sum+=ev.p_hat;
-                        let prob=ev.p_hat/max(w_sum,1e-30);
-                        if u_sel<prob {
-                            win_id=idx;
-                            win_emit=false;
-                            win_phat=ev.p_hat;
-                            u_sel=u_sel/max(prob,1e-7);
-                        } else {
-                            u_sel=(u_sel-prob)/max(1.0-prob,1e-7);
-                        }
-                    }
-                } else {
-                    let m_loc=16u;
-                    let inv_p=f32(n_cluster)/f32(m_loc);
-                    let h0=fg_hash(at^(frame*0x9e3779b1u)^0x13579bdfu);
-                    for(var k=0u;k<m_loc;k+=1u) {
-                        let hk=fg_hash(h0^(k*0x85ebca6bu));
-                        let ci=min(u32(fract((f32(k)+f32(hk&0xffffu)*(1.0/65536.0))/f32(m_loc))*f32(n_cluster)),n_cluster-1u);
-                        let idx=rl_light_index(ci);
-                        if idx>=lighting.count { continue; }
-                        let light=lights[idx];
-                        if light.kind.x==0u { continue; }
-                        let ev=rdi_eval_analytical(idx,s.world,s.shading);
-                        if ev.p_hat<=0.0 { continue; }
-                        let wk=ev.p_hat*inv_p;
-                        w_sum+=wk;
-                        let prob=wk/max(w_sum,1e-30);
-                        if u_sel<prob {
-                            win_id=idx;
-                            win_emit=false;
-                            win_phat=ev.p_hat;
-                            u_sel=u_sel/max(prob,1e-7);
-                        } else {
-                            u_sel=(u_sel-prob)/max(1.0-prob,1e-7);
-                        }
-                    }
-                }
-            }
-
-            // 2) Emissive area triangles (1..100,000+ via exact scan <= 16 or power CDF > 16).
-            if n_emit>0u {
-                if n_emit<=16u {
-                    for(var e=0u;e<n_emit;e+=1u) {
-                        let ev=rdi_eval_emissive(e,s.world,s.shading);
-                        if ev.p_hat<=0.0 { continue; }
-                        w_sum+=ev.p_hat;
-                        let prob=ev.p_hat/max(w_sum,1e-30);
-                        if u_sel<prob {
-                            win_id=e;
-                            win_emit=true;
-                            win_phat=ev.p_hat;
-                            u_sel=u_sel/max(prob,1e-7);
-                        } else {
-                            u_sel=(u_sel-prob)/max(1.0-prob,1e-7);
-                        }
-                    }
-                } else {
-                    let m_em=12u;
-                    let h0=fg_hash(at^(frame*0x27d4eb2fu)^0x517cc1b7u);
-                    for(var k=0u;k<m_em;k+=1u) {
-                        let hk=fg_hash(h0^(k*0xc2b2ae35u));
-                        let uk=fract((f32(k)+f32(hk&0xffffu)*(1.0/65536.0))/f32(m_em));
-                        let pick=gi_emitter_pick(uk);
-                        if pick.probability<=0.0 { continue; }
-                        let ev=rdi_eval_emissive(pick.index,s.world,s.shading);
-                        if ev.p_hat<=0.0 { continue; }
-                        let wk=ev.p_hat/max(f32(m_em)*pick.probability,1e-30);
-                        w_sum+=wk;
-                        let prob=wk/max(w_sum,1e-30);
-                        if u_sel<prob {
-                            win_id=pick.index;
-                            win_emit=true;
-                            win_phat=ev.p_hat;
-                            u_sel=u_sel/max(prob,1e-7);
-                        } else {
-                            u_sel=(u_sel-prob)/max(1.0-prob,1e-7);
-                        }
-                    }
-                }
-            }
-
-            var cur=RdiReservoir(win_id,win_emit,1u,u_packed,select(0.0,w_sum/max(win_phat,1e-30),win_id!=RDI_EMPTY && win_phat>0.0),win_phat);
-            var pen_world=-1.0;
-
+            // Reproject previous-frame independent temporal reservoir first so cold/disoccluded
+            // pixels (prev.m == 0) stratify 4 unbiased RIS+visibility draws in one light scan
+            // with zero steady-state overhead.
             let relight=fg_global_relight() || rdi_local_lights_changed() || fg_emitter_moved();
             var prev_at=0xffffffffu;
             var prev_world_pt=vec3<f32>(0.0);
             var prev_norm=g_norm;
             var prev=RdiReservoir(RDI_EMPTY,false,0u,0u,0.0,0.0);
-            if fg_state[3]!=0u && !relight && (cur.light_id!=RDI_EMPTY || n_cluster>0u || n_emit>0u) {
+            if fg_state[3]!=0u && !relight && (n_cluster>0u || n_emit>0u) {
                 let prev_inv=fg_previous_inv();
                 let prev_eye=fg_previous_eye();
                 let prev_pa=fg_previous_pixel_angle();
@@ -575,46 +478,208 @@ var<workgroup> rdi_wg_rays:atomic<u32>;
                 }
                 if prev_at!=0xffffffffu {
                     prev=rdi_load_res(rbank,prev_at,n_px);
+                    if rdi_light_moved(prev.light_id,prev.is_emissive) {
+                        prev=RdiReservoir(RDI_EMPTY,false,0u,0u,0.0,0.0);
+                        prev_at=0xffffffffu;
+                    }
+                }
+            }
+            // Stratify 4 unbiased RIS+visibility draws ONLY on full-screen frame 0 / camera cut
+            // (fg_state[3] == 0, 100% warp-coherent, zero steady-state divergence!) or freshly
+            // disoccluded wide emissive panels. Steady orbiting frames always trace 1 ray/px.
+            let is_cut_frame=fg_state[3]==0u;
+            let is_cold=is_cut_frame || (rdi_is_wide() && prev.m<=2u);
+
+            var unsh_irrad=vec3<f32>(0.0);
+            var unsh_dir_sum=vec3<f32>(0.0);
+
+            var win_id=RDI_EMPTY;
+            var win_emit=false;
+            var win_phat=0.0;
+            var c1_id=RDI_EMPTY; var c1_emit=false; var c1_phat=0.0;
+            var c2_id=RDI_EMPTY; var c2_emit=false; var c2_phat=0.0;
+            var c3_id=RDI_EMPTY; var c3_emit=false; var c3_phat=0.0;
+            var w_sum=0.0;
+            var n_sh_cands=0u;
+            var u_sel=rnd.x;
+            var u_sel1=fract(rnd.x+0.25);
+            var u_sel2=fract(rnd.x+0.50);
+            var u_sel3=fract(rnd.x+0.75);
+
+            // 1) Analytical local lights (exact scan up to 64 lights/cluster -> zero light-list
+            //    sampling noise on multi-light scenes; stratified 32-candidate scan beyond 64).
+            if n_cluster>0u {
+                if n_cluster<=64u {
+                    for(var i=0u;i<n_cluster;i+=1u) {
+                        let idx=rl_light_index(i);
+                        if idx>=lighting.count { continue; }
+                        let light=lights[idx];
+                        if light.kind.x==0u { continue; }
+                        let ev=rdi_eval_analytical(idx,s.world,s.shading);
+                        if ev.p_hat<=0.0 { continue; }
+                        if light.kind.w==0u {
+                            unsh_irrad+=ev.irrad_exp;
+                            unsh_dir_sum+=ev.dir*ev.p_hat;
+                            continue;
+                        }
+                        n_sh_cands+=1u;
+                        w_sum+=ev.p_hat;
+                        let prob=ev.p_hat/max(w_sum,1e-30);
+                        if u_sel<prob {
+                            win_id=idx; win_emit=false; win_phat=ev.p_hat;
+                            u_sel=u_sel/max(prob,1e-7);
+                        } else {
+                            u_sel=(u_sel-prob)/max(1.0-prob,1e-7);
+                        }
+                        if is_cold {
+                            if u_sel1<prob { c1_id=idx; c1_emit=false; c1_phat=ev.p_hat; u_sel1=u_sel1/max(prob,1e-7); }
+                            else { u_sel1=(u_sel1-prob)/max(1.0-prob,1e-7); }
+                            if u_sel2<prob { c2_id=idx; c2_emit=false; c2_phat=ev.p_hat; u_sel2=u_sel2/max(prob,1e-7); }
+                            else { u_sel2=(u_sel2-prob)/max(1.0-prob,1e-7); }
+                            if u_sel3<prob { c3_id=idx; c3_emit=false; c3_phat=ev.p_hat; u_sel3=u_sel3/max(prob,1e-7); }
+                            else { u_sel3=(u_sel3-prob)/max(1.0-prob,1e-7); }
+                        }
+                    }
+                } else {
+                    let m_loc=32u;
+                    let inv_p=f32(n_cluster)/f32(m_loc);
+                    let h0=fg_hash(at^(frame*0x9e3779b1u)^0x13579bdfu);
+                    for(var k=0u;k<m_loc;k+=1u) {
+                        let hk=fg_hash(h0^(k*0x85ebca6bu));
+                        let ci=min(u32(fract((f32(k)+f32(hk&0xffffu)*(1.0/65536.0))/f32(m_loc))*f32(n_cluster)),n_cluster-1u);
+                        let idx=rl_light_index(ci);
+                        if idx>=lighting.count { continue; }
+                        let light=lights[idx];
+                        if light.kind.x==0u { continue; }
+                        let ev=rdi_eval_analytical(idx,s.world,s.shading);
+                        if ev.p_hat<=0.0 { continue; }
+                        n_sh_cands+=1u;
+                        let wk=ev.p_hat*inv_p;
+                        w_sum+=wk;
+                        let prob=wk/max(w_sum,1e-30);
+                        if u_sel<prob {
+                            win_id=idx; win_emit=false; win_phat=ev.p_hat;
+                            u_sel=u_sel/max(prob,1e-7);
+                        } else {
+                            u_sel=(u_sel-prob)/max(1.0-prob,1e-7);
+                        }
+                        if is_cold {
+                            if u_sel1<prob { c1_id=idx; c1_emit=false; c1_phat=ev.p_hat; u_sel1=u_sel1/max(prob,1e-7); }
+                            else { u_sel1=(u_sel1-prob)/max(1.0-prob,1e-7); }
+                            if u_sel2<prob { c2_id=idx; c2_emit=false; c2_phat=ev.p_hat; u_sel2=u_sel2/max(prob,1e-7); }
+                            else { u_sel2=(u_sel2-prob)/max(1.0-prob,1e-7); }
+                            if u_sel3<prob { c3_id=idx; c3_emit=false; c3_phat=ev.p_hat; u_sel3=u_sel3/max(prob,1e-7); }
+                            else { u_sel3=(u_sel3-prob)/max(1.0-prob,1e-7); }
+                        }
+                    }
                 }
             }
 
+            // 2) Emissive area triangles (1..100,000+ via exact scan <= 16 or power CDF > 16).
+            if n_emit>0u {
+                if n_emit<=16u {
+                    for(var e=0u;e<n_emit;e+=1u) {
+                        let ev=rdi_eval_emissive(e,s.world,s.shading);
+                        if ev.p_hat<=0.0 { continue; }
+                        n_sh_cands+=1u;
+                        w_sum+=ev.p_hat;
+                        let prob=ev.p_hat/max(w_sum,1e-30);
+                        if u_sel<prob {
+                            win_id=e; win_emit=true; win_phat=ev.p_hat;
+                            u_sel=u_sel/max(prob,1e-7);
+                        } else {
+                            u_sel=(u_sel-prob)/max(1.0-prob,1e-7);
+                        }
+                        if is_cold {
+                            if u_sel1<prob { c1_id=e; c1_emit=true; c1_phat=ev.p_hat; u_sel1=u_sel1/max(prob,1e-7); }
+                            else { u_sel1=(u_sel1-prob)/max(1.0-prob,1e-7); }
+                            if u_sel2<prob { c2_id=e; c2_emit=true; c2_phat=ev.p_hat; u_sel2=u_sel2/max(prob,1e-7); }
+                            else { u_sel2=(u_sel2-prob)/max(1.0-prob,1e-7); }
+                            if u_sel3<prob { c3_id=e; c3_emit=true; c3_phat=ev.p_hat; u_sel3=u_sel3/max(prob,1e-7); }
+                            else { u_sel3=(u_sel3-prob)/max(1.0-prob,1e-7); }
+                        }
+                    }
+                } else {
+                    let m_em=16u;
+                    let h0=fg_hash(at^(frame*0x27d4eb2fu)^0x517cc1b7u);
+                    for(var k=0u;k<m_em;k+=1u) {
+                        let hk=fg_hash(h0^(k*0xc2b2ae35u));
+                        let uk=fract((f32(k)+f32(hk&0xffffu)*(1.0/65536.0))/f32(m_em));
+                        let pick=gi_emitter_pick(uk);
+                        if pick.probability<=0.0 { continue; }
+                        let ev=rdi_eval_emissive(pick.index,s.world,s.shading);
+                        if ev.p_hat<=0.0 { continue; }
+                        n_sh_cands+=1u;
+                        let wk=ev.p_hat/max(f32(m_em)*pick.probability,1e-30);
+                        w_sum+=wk;
+                        let prob=wk/max(w_sum,1e-30);
+                        if u_sel<prob {
+                            win_id=pick.index; win_emit=true; win_phat=ev.p_hat;
+                            u_sel=u_sel/max(prob,1e-7);
+                        } else {
+                            u_sel=(u_sel-prob)/max(1.0-prob,1e-7);
+                        }
+                        if is_cold {
+                            if u_sel1<prob { c1_id=pick.index; c1_emit=true; c1_phat=ev.p_hat; u_sel1=u_sel1/max(prob,1e-7); }
+                            else { u_sel1=(u_sel1-prob)/max(1.0-prob,1e-7); }
+                            if u_sel2<prob { c2_id=pick.index; c2_emit=true; c2_phat=ev.p_hat; u_sel2=u_sel2/max(prob,1e-7); }
+                            else { u_sel2=(u_sel2-prob)/max(1.0-prob,1e-7); }
+                            if u_sel3<prob { c3_id=pick.index; c3_emit=true; c3_phat=ev.p_hat; u_sel3=u_sel3/max(prob,1e-7); }
+                            else { u_sel3=(u_sel3-prob)/max(1.0-prob,1e-7); }
+                        }
+                    }
+                }
+            }
+
+            var cur=RdiReservoir(win_id,win_emit,1u,u_packed,select(0.0,w_sum/max(win_phat,1e-30),win_id!=RDI_EMPTY && win_phat>0.0),win_phat);
+            var pen_world=-1.0;
+
             // Trace visibility on winning RIS candidate before temporal merge. Steady pixels trace
-            // 1 ray; freshly disoccluded wide-area pixels (0% steady) stratify 2-4 rays cleanly.
+            // 1 ray (zero warp divergence); uniform frame-0/cut frames and cold wide-area panels
+            // stratify 4 unbiased rays inside ONE loop (single rdi_test_visibility call site).
             if cur.light_id!=RDI_EMPTY && cur.w_out>0.0 {
                 let needs_ray=cur.is_emissive || (cur.light_id<lighting.count && lights[cur.light_id].kind.w!=0u);
                 let is_area=cur.is_emissive || (cur.light_id<lighting.count && lights[cur.light_id].source.x>0.0);
-                let extra_rays=select(0u,select(select(0u,1u,prev.m<=2u),3u,prev.m==0u),rdi_is_wide() && needs_ray && is_area && !relight);
-                if needs_ray { atomicAdd(&rdi_wg_rays,1u+extra_rays); }
-                let vp0=rdi_test_visibility(cur.light_id,cur.is_emissive,cur.u_packed,s);
-                pen_world=vp0.y;
-                if extra_rays==0u {
-                    if vp0.x<=0.0 {
-                        cur.light_id=RDI_EMPTY;
-                        cur.w_out=0.0;
-                    } else {
-                        cur.w_out*=vp0.x;
-                    }
-                } else {
-                    let offs=array<vec2<f32>,3>(vec2<f32>(0.5,0.5),vec2<f32>(0.25,0.75),vec2<f32>(0.75,0.25));
-                    var vis_acc=max(vp0.x,0.0);
-                    var best_u=cur.u_packed;
-                    for(var kk=0u;kk<extra_rays;kk+=1u) {
-                        let uk=pack2x16unorm(fract(vec2<f32>(rnd.y,rnd.z)+offs[kk]));
-                        let vpk=rdi_test_visibility(cur.light_id,cur.is_emissive,uk,s);
-                        if vpk.y>=0.0 { pen_world=select(min(pen_world,vpk.y),vpk.y,pen_world<0.0); }
-                        if vpk.x>0.0 {
-                            if vis_acc<=0.0 { best_u=uk; }
-                            vis_acc+=vpk.x;
+                let stratify_cold=is_cold && needs_ray && (is_cut_frame || (rdi_is_wide() && is_area)) && (n_sh_cands>1u || is_area);
+                let n_rays=select(1u,select(2u,4u,is_cut_frame || prev.m==0u),stratify_cold);
+                if needs_ray { atomicAdd(&rdi_wg_rays,n_rays); }
+                let offs=array<vec2<f32>,4>(
+                    vec2<f32>(0.0,0.0),
+                    vec2<f32>(0.5,0.5),
+                    vec2<f32>(0.25,0.75),
+                    vec2<f32>(0.75,0.25),
+                );
+                let ids=array<u32,4>(win_id,c1_id,c2_id,c3_id);
+                let emits=array<u32,4>(u32(win_emit),u32(c1_emit),u32(c2_emit),u32(c3_emit));
+                let phats=array<f32,4>(win_phat,c1_phat,c2_phat,c3_phat);
+                var v_sum=0.0;
+                var u_pick=rnd.w;
+                var best_id=RDI_EMPTY; var best_emit=false; var best_phat=0.0; var best_u=u_packed;
+                for(var kk=0u;kk<n_rays;kk+=1u) {
+                    let kid=ids[kk];
+                    if kid==RDI_EMPTY { continue; }
+                    let kemit=emits[kk]!=0u;
+                    let kphat=phats[kk];
+                    let ku=pack2x16unorm(fract(vec2<f32>(rnd.y,rnd.z)+offs[kk]));
+                    let vp=rdi_test_visibility(kid,kemit,ku,s);
+                    if vp.y>=0.0 { pen_world=select(min(pen_world,vp.y),vp.y,pen_world<0.0); }
+                    if vp.x>0.0 {
+                        v_sum+=vp.x;
+                        let p=vp.x/max(v_sum,1e-30);
+                        if u_pick<p {
+                            best_id=kid; best_emit=kemit; best_phat=kphat; best_u=ku;
+                            u_pick=u_pick/max(p,1e-7);
+                        } else {
+                            u_pick=(u_pick-p)/max(1.0-p,1e-7);
                         }
                     }
-                    let vis_avg=vis_acc/f32(1u+extra_rays);
-                    if vis_avg<=0.0 {
-                        cur.light_id=RDI_EMPTY;
-                        cur.w_out=0.0;
-                    } else {
-                        cur.w_out*=vis_avg;
-                        cur.u_packed=best_u;
-                    }
+                }
+                let vis_avg=v_sum/f32(n_rays);
+                let out_m=select(1u,n_rays,is_cut_frame);
+                if vis_avg<=0.0 || best_id==RDI_EMPTY || best_phat<=0.0 {
+                    cur=RdiReservoir(RDI_EMPTY,false,out_m,u_packed,0.0,0.0);
+                } else {
+                    cur=RdiReservoir(best_id,best_emit,out_m,best_u,(w_sum*vis_avg)/max(best_phat,1e-30),best_phat);
                 }
             }
 
@@ -624,13 +689,17 @@ var<workgroup> rdi_wg_rays:atomic<u32>;
             if prev_at!=0xffffffffu && prev.m>0u {
                 let er=rdi_exp_ratio();
                 prev.p_hat*=er;
-                let m_cap=select(select(RDI_M_MAX,5u,s.moved),4u,fg_recently_changed());
+                let ev_prev_cur=rdi_eval_candidate(prev.light_id,prev.is_emissive,s.world,s.shading);
+                let p_prev_cur=ev_prev_cur.p_hat;
+                // Gentle per-light intensity flicker adapts smoothly via lower M cap without
+                // nuking reservoirs across static lights or falsely triggering on curved motion.
+                let intensity_drifted=rdi_local_intensity_changed()
+                    && abs(p_prev_cur-prev.p_hat)>0.08*max(p_prev_cur,prev.p_hat);
+                let m_cap=select(select(RDI_M_MAX,5u,s.moved),4u,intensity_drifted);
                 prev.m=min(prev.m,m_cap);
 
                 let m_cur=f32(cur.m);
                 let m_prev=f32(prev.m);
-                let ev_prev_cur=rdi_eval_candidate(prev.light_id,prev.is_emissive,s.world,s.shading);
-                let p_prev_cur=ev_prev_cur.p_hat;
                 let p_cur_prev=rdi_eval_candidate(cur.light_id,cur.is_emissive,prev_world_pt,prev_norm).p_hat;
 
                 var w_prev=0.0;
@@ -658,8 +727,12 @@ var<workgroup> rdi_wg_rays:atomic<u32>;
                 if res.w_out<=0.0 { res.light_id=RDI_EMPTY; }
             }
 
-            // Invalidate stale temporal reservoirs immediately on dynamic object/scene movement.
-            if picked_prev && res.light_id!=RDI_EMPTY && res.w_out>0.0 && (fg_recently_changed() || s.moved) {
+            // Invalidate stale temporal shadow reservoirs ONLY when a receiver, light, or dynamic
+            // blocker actually moved (spatially interleaved 1/4 phase avoids block stripes).
+            let check_prev_vis=s.moved
+                || rdi_light_moved(res.light_id,res.is_emissive)
+                || (fg_recently_changed() && (((id.x+id.y*3u+frame)&3u)==0u));
+            if picked_prev && res.light_id!=RDI_EMPTY && res.w_out>0.0 && check_prev_vis {
                 let needs_ray=res.is_emissive || (res.light_id<lighting.count && lights[res.light_id].kind.w!=0u);
                 if needs_ray { atomicAdd(&rdi_wg_rays,1u); }
                 let vp=rdi_test_visibility(res.light_id,res.is_emissive,res.u_packed,s);
@@ -726,8 +799,8 @@ var<workgroup> rdi_wg_rays:atomic<u32>;
             let wpp=pa*max(g_c.dist,0.05);
             let plane_tol=max(2.5*wpp,0.012);
 
-            let k_cnt=4u;
-            let k_f=4.0;
+            let k_cnt=select(4u,6u,r_c.m<4u);
+            let k_f=f32(k_cnt);
             let radius=select(4.0,8.0,r_c.m<4u);
             let a0=rnd.x*RDI_TAU;
 
@@ -892,11 +965,12 @@ var<workgroup> rdi_wg_rays:atomic<u32>;
                 win_emit=win.is_emissive;
             }
 
-            let relight=fg_global_relight() || rdi_local_lights_changed() || fg_emitter_moved();
+            let light_moved=rdi_light_moved(win.light_id,win.is_emissive);
+            let relight=fg_global_relight() || rdi_local_lights_changed() || fg_emitter_moved() || light_moved;
             if !relight && nbr_n>=2.0 {
                 let mean_n=nbr_l1/nbr_n;
                 let sig_n=sqrt(max(nbr_l2/nbr_n-mean_n*mean_n,0.0));
-                let cap=max(8.0*mean_n,mean_n+6.0*sig_n+0.5);
+                let cap=max(6.0*mean_n,mean_n+4.5*sig_n+0.12);
                 let wl=fg_luminance(win_irrad);
                 if wl>cap && wl>1e-5 {
                     win_irrad*=cap/wl;
@@ -1009,20 +1083,31 @@ var<workgroup> rdi_wg_rays:atomic<u32>;
                     let hd_len=length(h_dir);
                     h_dir=select(dom_dir,h_dir/hd_len,hd_len>1e-5);
 
-                    let moving=!fg_camera_still() || surf_moved || fg_recently_changed();
+                    let has_movers=fg_recently_changed();
+                    let hard_relight=relight || surf_moved;
+                    var local_jump=false;
                     if nbr_n>=1.0 {
                         let m1=(nbr_l1+tot_l)/(nbr_n+1.0);
                         let sig=sqrt(max((nbr_l2+tot_l*tot_l)/(nbr_n+1.0)-m1*m1,0.0));
-                        let k_var=select(select(4.0,2.0,moving),1.2,relight);
+                        let hy=fg_luminance(h_irrad);
+                        // Detect a genuine local shadow/light jump (e.g. rolling ball or moving
+                        // prop passing over THIS pixel) so movers clear trails in 1-2 frames
+                        // while static world surfaces stay rock-solid under camera orbit!
+                        local_jump=has_movers && abs(hy-m1)>2.2*sig+0.06;
+                        let fast_adapt=hard_relight || local_jump;
+                        let cam_moving=!fg_camera_still();
+                        let k_var=select(select(select(3.5,2.2,has_movers),2.0,cam_moving),1.2,fast_adapt);
                         let lo=max(m1-k_var*sig,0.0);
                         let hi=m1+k_var*sig+0.02;
-                        let hy=fg_luminance(h_irrad);
-                        if hy>1e-7 && (relight || (moving && h_n>=6.0) || hy>hi || hy<lo) {
+                        if hy>1e-7 && (fast_adapt || (cam_moving && h_n>=6.0) || hy>hi || hy<lo) {
                             h_irrad*=clamp(hy,lo,hi)/hy;
                         }
                     }
-                    let min_a=select(select(0.05,0.11,moving),0.50,relight);
-                    let alpha=max(1.0/(h_n+1.0),min_a);
+                    let fast_adapt=hard_relight || local_jump;
+                    let base_min_a=select(0.05,0.11,!fg_camera_still() || has_movers);
+                    let min_a=select(base_min_a,0.45,fast_adapt);
+                    let eff_n=select(h_n,min(h_n,2.0),local_jump);
+                    let alpha=max(1.0/(eff_n+1.0),min_a);
                     out_irrad=mix(h_irrad,tot_irrad,alpha);
                     let blended_dir=mix(h_dir,dom_dir,alpha);
                     let bd_len=length(blended_dir);
@@ -1032,7 +1117,7 @@ var<workgroup> rdi_wg_rays:atomic<u32>;
                     out_pen=select(h_pen*0.98,mix(h_pen,pen_px,max(alpha,0.30)),has_pen);
                     let diff_l=tot_l-fg_luminance(h_irrad);
                     out_var=mix(h_var,max(out_var,diff_l*diff_l),max(alpha,0.20));
-                    out_n=min(h_n+1.0,select(24.0,6.0,relight));
+                    out_n=min(eff_n+1.0,select(24.0,6.0,hard_relight));
                 }
             }
 
@@ -1137,9 +1222,10 @@ fn rdi_filter_pass(id:vec2<u32>, lane:u32, step:i32, src_bank:u32, dst_bank:u32,
             h_c=rdi_load_hist(src_bank,at,n_px);
             if h_c.valid {
                 y_c=fg_luminance(h_c.irrad);
-                let skip_unlit=y_c<=1e-6 && h_c.var_luma<=1e-6 && h_c.pen_px<0.25 && h_c.hist_n>=5.0;
-                let skip_narrow=(step>=4 && h_c.pen_px<step_f*0.75 && h_c.hist_n>=4.5)
-                    || (step==2 && h_c.hist_n>=6.0 && h_c.pen_px<1.5 && h_c.var_luma<0.0008*y_c*y_c);
+                let skip_unlit=y_c<=1e-6 && h_c.var_luma<=1e-6 && h_c.pen_px<0.25;
+                let skip_narrow=(step>=8 && h_c.pen_px<step_f*0.65 && h_c.hist_n>=5.0 && h_c.var_luma<0.001*y_c*y_c)
+                    || (step>=4 && h_c.hist_n>=6.0 && h_c.pen_px<1.5 && h_c.var_luma<0.002*y_c*y_c)
+                    || (step==2 && h_c.hist_n>=8.0 && h_c.pen_px<1.0 && h_c.var_luma<0.0005*y_c*y_c);
                 need_filter=!(skip_unlit || skip_narrow);
                 if need_filter { atomicOr(&rdi_wg_rays,1u); }
             }
@@ -1176,10 +1262,11 @@ fn rdi_filter_pass(id:vec2<u32>, lane:u32, step:i32, src_bank:u32, dst_bank:u32,
     let std_c=sqrt(max(h_c.var_luma,0.0));
     let soft_pen=smoothstep(1.0,8.0,h_c.pen_px);
     let young=clamp(1.0-(h_c.hist_n-1.0)/7.0,0.0,1.0);
+    let cold_frame=h_c.hist_n<=1.5;
     let cold_boost=select(0.0,young,soft_pen>0.15);
-    let k_sig=mix(mix(1.6,4.0,soft_pen),4.8,cold_boost);
+    let k_sig=mix(mix(1.6,4.0,soft_pen),4.8,cold_boost)+select(0.0,1.4,cold_frame);
     let rel_sig=mix(0.035,0.28,soft_pen)+cold_boost*0.38;
-    let sigma_base=k_sig*std_c+0.012+cold_boost*0.06;
+    let sigma_floor=0.012+cold_boost*0.06;
 
     var irrad_sum=h_c.irrad;
     var dir_sum=h_c.dir;
@@ -1189,6 +1276,11 @@ fn rdi_filter_pass(id:vec2<u32>, lane:u32, step:i32, src_bank:u32, dst_bank:u32,
     var pen_max=h_c.pen_px;
     var var_sum=h_c.var_luma;
     var w_sum=1.0;
+    // SVGF spatial 3x3 moment tracker ONLY on cold frame 0 / freshly disoccluded pixels (hist_n <= 1.5),
+    // never on converged shadow edges (hist_n >= 2) where temporal variance is already exact.
+    var sp_m1=y_c;
+    var sp_m2=y_c*y_c;
+    var sp_cnt=1.0;
     let kw=array<f32,3>(0.25,0.5,0.25);
 
     for(var dy=-1;dy<=1;dy+=1) {
@@ -1225,12 +1317,24 @@ fn rdi_filter_pass(id:vec2<u32>, lane:u32, step:i32, src_bank:u32, dst_bank:u32,
             if !h_q.valid { continue; }
 
             let y_q=fg_luminance(h_q.irrad);
+            if step==1 && cold_frame {
+                sp_m1+=y_q;
+                sp_m2+=y_q*y_q;
+                sp_cnt+=1.0;
+            }
             let dy_l=abs(y_q-y_c);
             if h_q.pen_px>pen_max && dy_l<0.55*max(y_c,y_q)+0.04 {
                 pen_max=h_q.pen_px;
             }
-            let y_ref=mix(y_c,max(y_c,y_q),max(soft_pen,cold_boost));
-            let sigma_y=max(sigma_base+rel_sig*y_ref,1e-4);
+            // Symmetric variance-guided edge-stop on young/soft-penumbra pixels prevents dark
+            // 1-SPP occluded zeroes from self-locking on frames 1-3 after disocclusion, while
+            // converged hard shadows (hist_n >= 4) keep tight y_c lock.
+            let std_q=sqrt(max(h_q.var_luma,0.0));
+            let young_sym=clamp(1.0-(h_c.hist_n-1.0)/3.0,0.0,1.0);
+            let sym_mix=max(max(soft_pen,cold_boost),young_sym);
+            let std_eff=mix(std_c,max(std_c,std_q*0.30),sym_mix);
+            let y_ref=mix(y_c,0.5*(y_c+y_q),sym_mix);
+            let sigma_y=max(k_sig*std_eff+rel_sig*y_ref+sigma_floor,1e-4);
             let lw=exp(-dy_l/sigma_y);
             let n2=nd*nd;let n4=n2*n2;let n8=n4*n4;let n16=n8*n8;
             let pw=exp(-perr*perr/(2.0*max(plane_tol*plane_tol*0.25,1e-8)));
@@ -1250,6 +1354,12 @@ fn rdi_filter_pass(id:vec2<u32>, lane:u32, step:i32, src_bank:u32, dst_bank:u32,
     let inv_w=1.0/w_sum;
     let dlen=length(dir_sum);
     let out_pen=max(pen_sum*inv_w,pen_max*0.92);
+    var out_var=min(var_sum*inv_w*inv_w*1.8,h_c.var_luma);
+    if step==1 && cold_frame && sp_cnt>=3.0 {
+        let m1_3=sp_m1/sp_cnt;
+        let sp_var=max(sp_m2/sp_cnt-m1_3*m1_3,0.0);
+        out_var=max(out_var,sp_var);
+    }
     let out_h=RdiHist(
         irrad_sum*inv_w,
         h_c.hist_n,
@@ -1257,7 +1367,7 @@ fn rdi_filter_pass(id:vec2<u32>, lane:u32, step:i32, src_bank:u32, dst_bank:u32,
         out_pen,
         clamp(ef_sum*inv_w,0.0,1.0),
         true,
-        min(var_sum*inv_w*inv_w*1.8,h_c.var_luma),
+        out_var,
         clamp(sharp_sum*inv_w,0.0,1.0),
     );
     if is_final {
@@ -1274,18 +1384,18 @@ fn rdi_filter_pass(id:vec2<u32>, lane:u32, step:i32, src_bank:u32, dst_bank:u32,
     rdi_filter_pass(id.xy,lane,1,fg_write_bank(),2u,false);
 }
 
-@compute @workgroup_size(8,4) fn rdi_filter_2_commit(
-    @builtin(global_invocation_id) id:vec3<u32>,
-    @builtin(local_invocation_index) lane:u32,
-) {
-    rdi_filter_pass(id.xy,lane,3,2u,2u,true);
-}
-
 @compute @workgroup_size(8,4) fn rdi_filter_2(
     @builtin(global_invocation_id) id:vec3<u32>,
     @builtin(local_invocation_index) lane:u32,
 ) {
     rdi_filter_pass(id.xy,lane,2,2u,fg_read_bank(),false);
+}
+
+@compute @workgroup_size(8,4) fn rdi_filter_3_commit(
+    @builtin(global_invocation_id) id:vec3<u32>,
+    @builtin(local_invocation_index) lane:u32,
+) {
+    rdi_filter_pass(id.xy,lane,4,fg_read_bank(),2u,true);
 }
 
 @compute @workgroup_size(8,4) fn rdi_filter_3(

@@ -125,3 +125,47 @@ Key root findings from Slice 0:
 | Arena Play / Night (1280×720) | `tr1` / `shading` / `visibility` | — | **0.31–0.39 / 0.40–0.50 / 0.21 ms** | Play **3.90 ms (256 fps)**, Night **6.35 ms (157 fps)** |
 
 *\*Slice 3/4 measured pre-Slice-4/5 sub-pass baseline on identical warm-cache `game_scene` 1080p configuration.*
+
+## 3. Core Noise, Anti-Ghosting & Multi-Light Polish (LANDED)
+
+A 1:1 pixel audit of Slice 5's 1080p `game_scene` captures revealed six underlying architectural/mathematical defects that were degrading multi-light, reflection, and dynamic-scene stability. Every defect was fixed at the core across both `HardwareRt` and `NonRt`:
+
+1. **Per-light change classification (`src/gi_receiver_pass.rs`, `shaders/restir_di.wgsl`):**
+   - Previously, `local_lights_digest` hashed every light's candela every frame, so `game_scene`'s `±10%` sinusoidal brazier fire flicker tripped `local_lights_changed = true` on **every frame**—wiping temporal ReSTIR DI reuse, disabling the firefly suppressor, and pinning the EMA to `alpha = 0.50` across all 27 static lanterns.
+   - Replaced with per-light `LocalLightStamp` + `diff_local_lights(...)`: hard global relight (`fg_state[0]` bit 6) triggers only on count/kind change, on/off switch, or `> 2×` intensity step; geometric/shadow changes flag only the affected light's bit in `fg_state[42..46]` (`FG_STATE_HEAD = 46`, 128 local lights) for zero-ghosting per-light reservoir invalidation; gentle candela drift sets bit 9 (`rdi_local_intensity_changed`) so smooth `M_cap = 4` adaptation applies only when light intensities actually drift (never false-triggering on curved meshes during camera motion).
+2. **Exact multi-light cluster scan up to 64 lights + warp-coherent cut stratification (`shaders/restir_di.wgsl`, `src/gi_receiver_pass.rs`):**
+   - Raised the exact analytical cluster scan threshold from `n_cluster <= 24u` to **`64u`** (and `32` stratified candidates beyond 64), eliminating light-list sampling variance on 27–64 light scenes.
+   - Reprojects previous-frame temporal reservoirs before tracing and stratifies 4 unbiased RIS+visibility draws inside a **single loop** (1 `rdi_test_visibility` call site -> zero software-BVH stack spill) only on warp-coherent cut/frame-0 (`fg_state[3] == 0u`) and cold wide-area panels (`rdi_is_wide() && prev.m <= 2u`), keeping steady orbiting frames at 1 ray/px.
+   - Replaced `rdi_filter_2_commit (step=3)` with hole-free power-of-two **`1 -> 2 -> 4`** (`rdi_filter_3_commit`, or `1 -> 2 -> 4 -> 8` on `rdi_wide`) with symmetric variance-guided edge stopping and cold-frame (`hist_n <= 1.5`) 3×3 SVGF variance injection.
+3. **Zero-firefly multi-light specular (`shaders/gi_receiver_pass.wgsl`):**
+   - Removed the raw undenoised 1-SPP RIS specular fallback (`up to 8×` per-pixel spikes in `primary_shade`). Matte/semi-rough dielectrics (`rough >= 0.45 && metal < 0.05`) reuse denoised `(rl_rdi_irrad, rl_rdi_dir)` at zero ray cost; glossy/metallic surfaces evaluate unshadowed lights exactly, trace deterministic center-of-source visibility for the top-3 shadowed specular lights, and modulate the dim multi-light tail (`#4..#N`) by the denoised diffuse visibility ratio.
+4. **Mover-aware local anti-ghosting without nuking static surfaces (`src/reflection_pass.rs`, `shaders/reflections_composite.wgsl`, `shaders/restir_di.wgsl`, `shaders/restir_gi.wgsl`):**
+   - Previously, `reflection_pass.rs` passed `self.gi.recently_changed() || self.gi.emitter_moved()` as a hard history reset (`prev_valid = false`), completely disabling Virtual-Depth ReBLUR temporal accumulation on every frame of any scene containing a moving prop (spinning cube / walking character).
+   - Now packs `has_movers` (bit 0) and `emitter_moved` (bit 1) as hints that tighten 3×3 Salvi variance clipping and snap `h_n = min(h_n, 2.0)` on local luminance jumps—and applies the same local-jump detector + spatially-interleaved temporal visibility re-validation in `restir_di.wgsl` and `restir_gi.wgsl`—so moving blockers/balls clear trails in 1–2 frames while static backgrounds stay rock-solid.
+5. **Curved satin reflection polish & dark-shadow firefly suppression (`src/program.rs`, `shaders/reflections_composite.wgsl`):**
+   - Raised `RL_PASS_CHECKER` rough-checkerboard threshold from `0.25 -> 0.28` so satin `rough = 0.25` surfaces stay full-res without 2×2 checkerboard micro-grain, and kept `rl_filter_fs` dense `step_px = 1` 5×5 with curvature-friendly `dot(n, nq) >= 0.78` (`n^4`, placement + tangent-plane locked) for all `rough < 0.32`. Exact mirrors (`rough < 0.05`) remain untouched.
+   - Removed the `rest_mean > 1e-5` / `n_luma > 1e-5` guards in `rl_atrous1_fs` that had disabled firefly suppression whenever neighboring pixels were dark (fixing white speckles on dark shadowed surfaces during motion), gated history-length snapping on movers/emitters/extreme jumps, and strengthened frame-1 disocclusion spatial blending (`0.90`).
+6. **Motion & disocclusion hardening across GI, DI, and SIGMA sun shadows (`shaders/restir_gi.wgsl`, `shaders/restir_di.wgsl`, `shaders/sun_sigma.wgsl`, `src/sun_sigma.rs`):**
+   - Moved `rgi_spatial`'s single-sample firefly clamp before the history check and extended it to both `bounce_sh` and `sky_sh` so freshly disoccluded pixels during fast camera pans never inject white GI spikes into shadows; fixed `rgi_filter_pass` so cold/occluded (`e_c == 0`) Monte Carlo zeroes never lock themselves against lit coplanar neighbors as dark spots.
+   - Tightened `rdi_spatial`'s dark-shadow firefly cap (`+0.12`) and smoothed frames 1–3 symmetric variance edge-stopping in `rdi_filter_pass`.
+   - Packed `has_movers` into `sigma.flags.z` bit 1 in `src/sun_sigma.rs` so `sigma_temporal` widens static-world panning variance clipping (`k_var=1.85`, `jump > 0.28`) while keeping instant rolling-ball shadow resets (`jump > 0.14`), and pre-blends cold disoccluded mixed-tile shadow pixels into `sigma_ping_out`.
+
+### Verification & Timings (RTX 4070 SUPER, Release, Warm Cache)
+
+- **All tests PASS:**
+  - `cargo test --release --lib`: **348/348 PASS** (including all Naga + SPIR-V validation on RT & Non-RT).
+  - `arena_night_shadows_and_stairs_repro`: **RT** `wall brms=1.72, bmax=13.98` (down from `2.03 / 21.14`), `stairs brms=1.11`, `close brms=2.42 < 2.60, bmax=26.19 < 28.0, fringe_max=7`; **Non-RT** `wall brms=1.71, bmax=17.84`, `stairs brms=1.11`, `close brms=2.45 < 2.60, bmax=26.49 < 28.0, fringe_max=7` — **PASS**.
+  - `arena_play_four_bugs_repro` (moving wall, rolling-ball shadow anti-ghosting, night GI, RT==NonRt arch soffit) — **PASS**.
+  - `arena_night_preset_repro` (RT & Non-RT `f1/f36/pan/pan36/ov36/ov_pan`, RT==Non-RT within 0.08 luma) — **PASS**.
+  - `arena_corner_still_and_fast_pan_without_gi_spots_or_blotches` (RT & Non-RT) — **PASS**.
+  - `gi_furnace` (120 frames, RT & Non-RT) — **PASS**.
+  - `gpu_r1n_mirror_identity` (0 failed channels) — **PASS**.
+  - Open pre-existing gap (recorded openly): `arena_night_south_wall_repro` `pan` (`hp=1.14` vs `< 0.85` on freshly revealed 35° whip-pan left edge; `still` `0.76` and `walk` `0.85` pass).
+- **1:1 Visual inspection (`1000×540` settled + `960×540` raw `--no-post` mid-90°-pan crops, RT & Non-RT, Noon/Dusk/27-Lantern Night + Cold Frame 0):** Zero salt-and-pepper noise, zero specular fireflies, zero puddle or gold-sphere checkerboard grain, zero white spots in shadow or dark spots in lit areas during fast motion, crisp moving-object shadows with zero trails, and RT == Non-RT visual parity.
+- **Shader compile time (`gi_receiver_compile_seconds`):** warm cache **0.034–0.038 s** (RT & Non-RT); cold SPIR-V **1.37 s** (RT) / **1.84 s** (Non-RT).
+- **Measured 1080p `game_scene` pass medians** (`polish-final`, **contended** with CS2 foreground; uncontended reference from `polish-run2` noted):
+  - `gs_rt_dusk`: `rdi_sample=0.54 ms`, `shading=0.92 ms`, `tr1=1.12 ms`, `sun_shadow=0.46 ms` (span `10.73 ms` / 93 fps contended; `9.83 ms` / 102 fps uncontended).
+  - `gs_rt_night` (27 lanterns): `rdi_sample=0.67 ms`, `shading=1.56 ms`, `tr1=0.90 ms`, `sun_shadow=0.46 ms` (span `11.50 ms` / 87 fps contended; `11.09 ms` / 90 fps uncontended).
+  - `gs_nonrt_dusk`: `rdi_sample=1.17 ms` (down from `2.68 ms` before removing warp divergence), `shading=1.23 ms`, `sun_shadow=1.74 ms`, `tr1=1.11 ms` (span `14.76 ms` / 68 fps contended).
+  - `gs_nonrt_night` (27 lanterns): `rdi_sample=1.44 ms` (down from `2.71 ms`), `shading=2.04 ms` (down from `10.89 ms` baseline), `sun_shadow=1.72 ms`, `tr1=1.01 ms` (span `16.83 ms` / 59 fps contended).
+

@@ -364,8 +364,9 @@ struct RgiPipelines {
     filter3: Owned<wgpu::ComputePipeline>,
     resolve: Owned<wgpu::ComputePipeline>,
     rgi_group: Owned<wgpu::BindGroupLayout>,
-    /// Unified ReSTIR DI (Slice 2): sample, spatial, filter1 (1), filter2_commit (3 -> gi_prepared),
-    /// and wide-penumbra filter2 (2), filter3 (4), filter4 (8 -> gi_prepared) for emissives/large area lights.
+    /// Unified ReSTIR DI (Slice 2): sample, spatial, filter1 (1), filter2 (2),
+    /// filter3_commit (4 -> gi_prepared) for standard local lights, plus filter3 (4) and
+    /// filter4 (8 -> gi_prepared) for wide-penumbra emissives/large area lights.
     rdi: [Owned<wgpu::ComputePipeline>; 7],
     rdi_group: Owned<wgpu::BindGroupLayout>,
 }
@@ -380,43 +381,137 @@ pub(in crate::renderer) struct ReceiverPipelines {
     /// empty, or the reuse keys (`reuse`).
     lean: bool,
     group_layout: Owned<wgpu::BindGroupLayout>,
-    /// 1-SPP ReSTIR GI (6 passes) + Unified ReSTIR DI (4 passes).
+    /// 1-SPP ReSTIR GI (6 passes) + Unified ReSTIR DI (5-6 passes).
     rgi: Option<RgiPipelines>,
 }
 
-fn local_lights_digest(lights: &[crate::Light]) -> (bool, bool, u64) {
-    use std::hash::{Hash, Hasher};
-    let mut h = std::collections::hash_map::DefaultHasher::new();
+#[derive(Clone, Copy)]
+struct LocalLightStamp {
+    kind: u8,
+    position: [f32; 3],
+    travel: [f32; 3],
+    range: f32,
+    inner: f32,
+    outer: f32,
+    source_radius: f32,
+    cast_shadows: Option<bool>,
+    max_candela: f32,
+}
+
+fn snapshot_local_lights(lights: &[crate::Light]) -> (bool, bool, Vec<LocalLightStamp>) {
     let mut has_local = false;
     let mut has_large_area = false;
-    for (idx, light) in lights.iter().enumerate() {
-        match *light {
-            crate::Light::Directional { .. } => {}
+    let mut out = Vec::with_capacity(lights.len());
+    for light in lights {
+        let stamp = match *light {
+            crate::Light::Directional { .. } => LocalLightStamp {
+                kind: 0,
+                position: [0.0; 3],
+                travel: [0.0; 3],
+                range: 0.0,
+                inner: 0.0,
+                outer: 0.0,
+                source_radius: 0.0,
+                cast_shadows: None,
+                max_candela: 0.0,
+            },
             crate::Light::Point { position, candela, range, source_radius, cast_shadows } => {
                 has_local = true;
                 if source_radius >= 0.35 {
                     has_large_area = true;
                 }
-                (1u8, idx as u32).hash(&mut h);
-                for f in position.to_array().into_iter().chain(candela).chain([range.unwrap_or(-1.0), source_radius]) {
-                    f.to_bits().hash(&mut h);
+                LocalLightStamp {
+                    kind: 1,
+                    position: position.to_array(),
+                    travel: [0.0; 3],
+                    range: range.unwrap_or(-1.0),
+                    inner: 0.0,
+                    outer: 0.0,
+                    source_radius,
+                    cast_shadows,
+                    max_candela: candela[0].max(candela[1]).max(candela[2]).max(0.0),
                 }
-                cast_shadows.hash(&mut h);
             }
             crate::Light::Spot { position, travel, candela, range, inner, outer, source_radius, cast_shadows } => {
                 has_local = true;
                 if source_radius >= 0.35 {
                     has_large_area = true;
                 }
-                (2u8, idx as u32).hash(&mut h);
-                for f in position.to_array().into_iter().chain(travel.to_array()).chain(candela).chain([range.unwrap_or(-1.0), inner, outer, source_radius]) {
-                    f.to_bits().hash(&mut h);
+                LocalLightStamp {
+                    kind: 2,
+                    position: position.to_array(),
+                    travel: travel.to_array(),
+                    range: range.unwrap_or(-1.0),
+                    inner,
+                    outer,
+                    source_radius,
+                    cast_shadows,
+                    max_candela: candela[0].max(candela[1]).max(candela[2]).max(0.0),
                 }
-                cast_shadows.hash(&mut h);
+            }
+        };
+        out.push(stamp);
+    }
+    (has_local, has_large_area, out)
+}
+
+/// Classifies local-light changes per light so gentle intensity flicker (e.g. a fire flickering
+/// +/-10%) never nukes temporal reservoirs across static lanterns, while a light switching on/off
+/// or stepping >2x triggers an immediate global relight, moving a light flags only that light's
+/// bit in `moved_mask` (4x u32 = 128 lights) for zero-ghosting per-light invalidation, and
+/// `intensity_changed` flags gentle candela drift so static curved geometry never false-triggers.
+fn diff_local_lights(
+    prev: Option<&[LocalLightStamp]>,
+    cur: &[LocalLightStamp],
+) -> (bool, bool, [u32; 4]) {
+    let mut moved_mask = [0u32; 4];
+    let Some(prev) = prev else {
+        return (false, false, moved_mask);
+    };
+    if prev.len() != cur.len() {
+        return (true, true, moved_mask);
+    }
+    let mut hard_step = false;
+    let mut intensity_changed = false;
+    for (idx, (p, c)) in prev.iter().zip(cur.iter()).enumerate() {
+        if p.kind != c.kind {
+            return (true, true, moved_mask);
+        }
+        if c.kind == 0 {
+            continue;
+        }
+        let p_on = p.max_candela > 1e-6;
+        let c_on = c.max_candela > 1e-6;
+        if p_on != c_on {
+            hard_step = true;
+            intensity_changed = true;
+        } else if p_on && c_on {
+            let ratio = (c.max_candela / p.max_candela).max(p.max_candela / c.max_candela);
+            if ratio > 2.0 {
+                hard_step = true;
+            }
+            if ratio > 1.005 {
+                intensity_changed = true;
+            }
+        }
+        let pos_moved = (0..3).any(|k| (p.position[k] - c.position[k]).abs() > 1e-3);
+        let dir_moved = (0..3).any(|k| (p.travel[k] - c.travel[k]).abs() > 1e-3);
+        let geom_changed = pos_moved
+            || dir_moved
+            || (p.range - c.range).abs() > 1e-3
+            || (p.inner - c.inner).abs() > 1e-3
+            || (p.outer - c.outer).abs() > 1e-3
+            || (p.source_radius - c.source_radius).abs() > 1e-3
+            || p.cast_shadows != c.cast_shadows;
+        if geom_changed {
+            if idx < 128 {
+                moved_mask[idx >> 5] |= 1u32 << (idx & 31);
+            } else {
+                hard_step = true;
             }
         }
     }
-    (has_local, has_large_area, h.finish())
+    (hard_step, intensity_changed, moved_mask)
 }
 
 pub(super) struct Targets {
@@ -453,7 +548,7 @@ pub(super) struct Targets {
     previous_eye: Option<glam::Vec3>,
     previous_pixel_angle: f32,
     previous_exposure: f32,
-    previous_local_lights: Option<u64>,
+    previous_local_lights: Option<Vec<LocalLightStamp>>,
     cut_frames: u32,
     direct_allowed: bool,
     run_rdi: bool,
@@ -462,8 +557,9 @@ pub(super) struct Targets {
     half_size: [u32; 2],
 }
 /// Header words in `probe_state` (gi_receiver_pass.wgsl FG_STATE_HEAD):
-/// words 0..40 uploaded by CPU; word 40 GPU-persistent mode; word 41 previous frame exposure.
-const FG_STATE_HEAD: u64 = 42;
+/// words 0..40 uploaded by CPU; word 40 GPU-persistent mode; word 41 previous frame exposure;
+/// words 42..46 per-light moved/geometry-changed bitmask (128 local lights).
+const FG_STATE_HEAD: u64 = 46;
 const RGI_SLOT_BYTES: u64 = 48;
 const RGI_HIST_BYTES: u64 = 32;
 const RDI_RES_BYTES: u64 = 24;
@@ -637,11 +733,11 @@ impl Renderer {
         let current_pixel_angle =
             2.0 * (0.5 * camera.fov_y()).tan() / target.size[1].max(1) as f32;
         let current_exposure = self.lighting.pending.exposure;
-        let (has_local, has_large_area, local_hash) = local_lights_digest(&self.lighting.source_lights);
+        let (has_local, has_large_area, local_stamps) =
+            snapshot_local_lights(&self.lighting.source_lights);
         let rdi_has_local = restir_di() && has_local && target.direct_allowed;
-        let local_lights_changed = target
-            .previous_local_lights
-            .is_some_and(|prev_h| prev_h != local_hash);
+        let (local_lights_changed, local_intensity_changed, local_moved_mask) =
+            diff_local_lights(target.previous_local_lights.as_deref(), &local_stamps);
         let has_emitters = self.gi.has_emitters();
         let run_rdi = target.direct_allowed && (has_emitters || rdi_has_local);
         let rdi_wide = has_emitters || has_large_area;
@@ -692,7 +788,8 @@ impl Renderer {
                     | (u32::from(self.gi.global_relight()) << 5)
                     | (u32::from(local_lights_changed) << 6)
                     | (u32::from(rdi_has_local) << 7)
-                    | (u32::from(rdi_wide) << 8);
+                    | (u32::from(rdi_wide) << 8)
+                    | (u32::from(local_intensity_changed) << 9);
                 words[1] = target.gather_frame;
                 words[2] = target.gather_frame & 1;
                 words[3] = u32::from(prev.is_some());
@@ -707,14 +804,18 @@ impl Renderer {
                 words[38] = prev_eye.z.to_bits();
                 words[39] = prev_pa.to_bits();
                 words[41] = prev_exp.to_bits();
+                words[42..46].copy_from_slice(&local_moved_mask);
                 if prev.is_some() {
                     self.queue.write_buffer(
                         &state.value,
                         0,
                         &words[..40].iter().flat_map(|w| w.to_ne_bytes()).collect::<Vec<_>>(),
                     );
-                    self.queue
-                        .write_buffer(&state.value, 41 * 4, &words[41].to_ne_bytes());
+                    self.queue.write_buffer(
+                        &state.value,
+                        41 * 4,
+                        &words[41..].iter().flat_map(|w| w.to_ne_bytes()).collect::<Vec<_>>(),
+                    );
                 } else {
                     self.queue.write_buffer(
                         &state.value,
@@ -732,7 +833,7 @@ impl Renderer {
         target.previous_eye = Some(current_eye);
         target.previous_pixel_angle = current_pixel_angle;
         target.previous_exposure = current_exposure;
-        target.previous_local_lights = Some(local_hash);
+        target.previous_local_lights = Some(local_stamps);
         target.cut_frames = next_cut_frames;
         target.run_rdi = run_rdi;
         target.rdi_wide = rdi_wide;
@@ -905,8 +1006,8 @@ impl Renderer {
                     build_entry(&rdi_layout, "rdi_sample"),
                     build_entry(&rdi_layout, "rdi_spatial"),
                     build_entry(&rdi_layout, "rdi_filter_1"),
-                    build_entry(&rdi_layout, "rdi_filter_2_commit"),
                     build_entry(&rdi_layout, "rdi_filter_2"),
+                    build_entry(&rdi_layout, "rdi_filter_3_commit"),
                     build_entry(&rdi_layout, "rdi_filter_3"),
                     build_entry(&rdi_layout, "rdi_filter_4"),
                 ],
@@ -1032,16 +1133,16 @@ impl Renderer {
                     ],
                 });
                 let full_grid = [target.size[0].div_ceil(8), target.size[1].div_ceil(4)];
-                let [rdi_sample, rdi_spatial, rdi_filter_1, rdi_filter_2_commit, rdi_filter_2, rdi_filter_3, rdi_filter_4] = &rgi.rdi;
+                let [rdi_sample, rdi_spatial, rdi_filter_1, rdi_filter_2, rdi_filter_3_commit, rdi_filter_3, rdi_filter_4] = &rgi.rdi;
                 dispatch("rdi_sample", rdi_sample, &rdi_bg, Some(full_grid));
                 dispatch("rdi_spatial", rdi_spatial, &rdi_bg, Some(full_grid));
                 dispatch("rdi_filter_1", rdi_filter_1, &rdi_bg, Some(full_grid));
+                dispatch("rdi_filter_2", rdi_filter_2, &rdi_bg, Some(full_grid));
                 if target.rdi_wide {
-                    dispatch("rdi_filter_2", rdi_filter_2, &rdi_bg, Some(full_grid));
                     dispatch("rdi_filter_3", rdi_filter_3, &rdi_bg, Some(full_grid));
                     dispatch("rdi_filter_4", rdi_filter_4, &rdi_bg, Some(full_grid));
                 } else {
-                    dispatch("rdi_filter_2", rdi_filter_2_commit, &rdi_bg, Some(full_grid));
+                    dispatch("rdi_filter_3", rdi_filter_3_commit, &rdi_bg, Some(full_grid));
                 }
             }
             return;
