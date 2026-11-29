@@ -629,6 +629,7 @@ fn every_shadow_ray_query_culls_with_the_shadow_mask() {
                 .unwrap_or("");
             let shadow = call.contains("TERMINATE_ON_FIRST_HIT")
                 || file.ends_with("fresh_shadows.wgsl")
+                || file.ends_with("sun_sigma_rt.wgsl")
                 || function.starts_with("transmitted_");
             let mask = call.split(',').nth(1).unwrap().trim();
             if shadow {
@@ -650,12 +651,13 @@ fn every_shadow_ray_query_culls_with_the_shadow_mask() {
             }
         }
     }
-    // fresh_shadows, hardware_shadows, local_light_ray, reflections (and its program template),
+    // fresh_shadows, sun_sigma_rt (closest-hit blocker-distance sun shadow ray),
+    // hardware_shadows, local_light_ray, reflections (and its program template),
     // gi_rays_hardware (visibility within a distance, and sky visibility with see-through
     // placements on), the atmosphere, the reference tracer, the live reference's transmitted
     // shadow ray, and reflections' rl_blocked / rl_shadow_hit_t (the final gather's emitter
     // visibility and blocker distance) with their software seams in program.rs.
-    assert_eq!(shadow_rays, 14);
+    assert_eq!(shadow_rays, 15);
     // Modules without scene.wgsl take the declaration after their directives.
     assert_eq!(
         crate::shadows::with_shadow_caster_mask("enable wgpu_ray_query;\nfn f() {}\n"),

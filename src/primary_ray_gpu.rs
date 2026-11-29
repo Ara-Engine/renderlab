@@ -19,6 +19,8 @@ use film_accumulation::{FilmLayouts, FilmState};
 mod shadow_visibility_filter;
 #[path = "sun_vis_pass.rs"]
 pub(super) mod sun_vis_pass;
+#[path = "sun_sigma.rs"]
+pub(super) mod sun_sigma;
 #[path = "temporal_reconstruction.rs"]
 pub(crate) mod temporal_reconstruction;
 // MP1: per-program deferred shading of mixed-program frames.
@@ -919,6 +921,8 @@ pub(super) struct Targets {
     /// U-RTVIS: the reflection pass's L, H, R and D while RENDERLAB_RL_PASS=1.
     pub rl_pass: Option<reflection_pass::PassTargets>,
     pub gi_receiver: Option<gi_receiver_pass::Targets>,
+    /// Slice 4: unified SIGMA sun-shadow denoiser targets & ping-pong history (RT & Non-RT).
+    pub sun_sigma: Option<sun_sigma::SunSigmaTargets>,
 }
 /// Per pixel two halves of four r32uint layers, and the frame record (written by
 /// `prepare_reconstruction`; zero, so never read, without reconstruction).
@@ -1058,6 +1062,8 @@ pub(super) struct PrimaryState {
     rl_pipelines: [Option<reflection_pass::TracePipelines>; 2],
     /// U-RTVIS: rl_resolve while RENDERLAB_RL_RESOLVE_PASS=1.
     rl_resolve: Option<reflection_pass::ResolveKit>,
+    /// Slice 4: shared SIGMA sun-shadow pipelines (RT sample + shared 3-pass denoiser).
+    pub(super) sun_sigma: Option<sun_sigma::SunSigmaKit>,
     fresh_bindings: Owned<wgpu::BindGroupLayout>,
     fresh_layout: Owned<wgpu::PipelineLayout>,
     interactive_bindings: Owned<wgpu::BindGroupLayout>,
@@ -1582,6 +1588,7 @@ impl PrimaryState {
             rl_pipelines: [None, None],
             rl_resolve: crate::program::rl_resolve_pass_on()
                 .then(|| reflection_pass::ResolveKit::new(device, ledger)),
+            sun_sigma: sun_sigma::enabled().then(|| sun_sigma::SunSigmaKit::new(device, ledger)),
             array_bindings,
             material_bindings,
             frame: None,
@@ -1626,6 +1633,7 @@ impl PrimaryState {
             light_vis: self.light_vis.clone(),
             rl_pipelines: self.rl_pipelines.clone(),
             rl_resolve: self.rl_resolve.clone(),
+            sun_sigma: self.sun_sigma.clone(),
             fresh_bindings: self.fresh_bindings.clone(),
             fresh_layout: self.fresh_layout.clone(),
             interactive_bindings: self.interactive_bindings.clone(),
@@ -2613,6 +2621,7 @@ impl Renderer {
                     .then(|| self.rl_pass_targets(size)),
                 gi_receiver: gi_receiver_pass::enabled(&self.device)
                     .then(|| self.gi_receiver_targets(size)),
+                sun_sigma: sun_sigma::enabled().then(|| self.sun_sigma_targets(size)),
                 fog_depth: (fog_cull::enabled() && self.hardware_shadows.is_some()).then(|| fog_cull::Depth::new(self, size)),
                 hit: target("primary hit records", size, wgpu::TextureFormat::Rgba32Uint),
                 epsilon: target(
@@ -3041,6 +3050,12 @@ impl Renderer {
         encoder: &mut wgpu::CommandEncoder,
         timestamp_writes: Option<wgpu::ComputePassTimestampWrites<'_>>,
     ) {
+        if sun_sigma::enabled()
+            && self.view.reconstruction_frame.is_some()
+            && self.encode_sun_sigma_rt(encoder, timestamp_writes.clone())
+        {
+            return;
+        }
         let p = self.pipeline.primary.as_ref().unwrap();
         let state = self.view.primary.as_ref().unwrap();
         let reconstructed = p

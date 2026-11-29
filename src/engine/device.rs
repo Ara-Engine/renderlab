@@ -168,11 +168,14 @@ pub(crate) fn request_device(
             | wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES);
     let (features, required_limits, experimental_features) = match path {
         RenderPath::HardwareRt => (
-            // RENDERLAB_RT_PRIMARY (measurement): the visibility buffer's 64-bit raster atomics.
+            // Slice 4: request visibility-buffer raster features when the adapter supports them
+            // so HardwareRt defaults to raster VisibilityBuffer + 1-SPP SIGMA sun shadows.
             if crate::renderer::primary_ray_gpu::rt_primary_switch().is_some() {
                 rt_features() | crate::VISIBILITY_RASTER_FEATURES | crate::VIRTUAL_FEATURES
             } else {
                 rt_features()
+                    | (adapter.features()
+                        & (crate::VISIBILITY_RASTER_FEATURES | crate::VIRTUAL_FEATURES))
             },
             rt_limits(&limits),
             // SAFETY: only reached with the caller's `ExperimentalRayQuery` acknowledgment

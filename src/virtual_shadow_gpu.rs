@@ -523,9 +523,11 @@ struct Pipelines {
     /// on first use with the exact lookup's constants).
     queue_args: Owned<wgpu::ComputePipeline>,
     queued: Option<Owned<wgpu::ComputePipeline>>,
-    /// N-VSM1 (shaders/virtual_shadow_disk.wgsl): its page requests and its lookup.
+    /// N-VSM1 (shaders/virtual_shadow_disk.wgsl): its page requests, 64-bit lookup, and
+    /// Slice 4 1-SPP SIGMA 1D clipmap ray march (`vd_sigma_lookup`).
     disk_mark: Owned<wgpu::ComputePipeline>,
     disk: Owned<wgpu::ComputePipeline>,
+    disk_sigma: Owned<wgpu::ComputePipeline>,
     /// The sparse pool's passes (vsm_release, vsm_allocate, vsm_clear_sparse, vsm_mip_sparse).
     release: Owned<wgpu::ComputePipeline>,
     allocate: Owned<wgpu::ComputePipeline>,
@@ -1867,6 +1869,7 @@ impl VirtualState {
             Job::Compute(&map_module, "vmap_lookup", &map_layout, vec![]),
             Job::Compute(&disk_module, "vd_mark", &mark_layout, vec![]),
             Job::Compute(&disk_module, "vd_lookup", &disk_layout, vec![]),
+            Job::Compute(&disk_module, "vd_sigma_lookup", &disk_layout, vec![]),
             Job::Compute(&record_module, "vsm_record", &horizon_layout, vec![]),
             Job::Compute(&module, "vsm_mark", &mark_layout, vsm(vec![])),
             Job::Compute(&module, "vsm_compact", &compact_layout, vsm(vec![])),
@@ -1974,6 +1977,7 @@ impl VirtualState {
         let map = compute();
         let disk_mark = compute();
         let disk = compute();
+        let disk_sigma = compute();
         let record = compute();
         let (mark, compact, clear, cull, finish, mip) = (compute(), compute(), compute(), compute(), compute(), compute());
         let software = [compute(), compute()];
@@ -2008,6 +2012,7 @@ impl VirtualState {
             queued: None,
             disk_mark,
             disk,
+            disk_sigma,
             release: compute(),
             allocate: compute(),
             clear_sparse: compute(),
@@ -4036,6 +4041,15 @@ impl Renderer {
         let map = state.settings.lookup.map();
         let hybrid = state.settings.lookup == VirtualLookup::Hybrid;
         let disk = state.settings.lookup == VirtualLookup::Disk;
+        let disk_sigma = disk
+            && primary_ray_gpu::sun_sigma::enabled()
+            && self.view.reconstruction_frame.is_some()
+            && state.schedule == 0
+            && primary.sun_sigma.is_some()
+            && primary
+                .targets
+                .as_ref()
+                .is_some_and(|t| t.sun_sigma.is_some());
         if map && state.page_work {
             mark(encoder, "sun_shadow.planes");
             // N8k: the planes of the pages rasterized this frame, one workgroup per page slot.
@@ -4122,8 +4136,8 @@ impl Renderer {
                     } else {
                         t.beginning_of_pass_write_index
                     },
-                    // The hybrid's exact pass ends the span instead.
-                    end_of_pass_write_index: if hybrid {
+                    // The hybrid's exact pass or SIGMA's final denoise pass ends the span instead.
+                    end_of_pass_write_index: if hybrid || disk_sigma {
                         None
                     } else {
                         t.end_of_pass_write_index
@@ -4138,7 +4152,7 @@ impl Renderer {
             pass.set_pipeline(&p.map);
             pass.set_bind_group(0, &*g.map, &[]);
         } else if disk {
-            pass.set_pipeline(&p.disk);
+            pass.set_pipeline(if disk_sigma { &p.disk_sigma } else { &p.disk });
             pass.set_bind_group(0, &*g.disk, &[]);
             pass.set_bind_group(1, arrays, &[]);
         } else {
@@ -4182,6 +4196,18 @@ impl Renderer {
             }
         }
         drop(pass);
+        if disk_sigma {
+            mark(encoder, "sun_shadow.sigma");
+            let sigma_end_ts = timestamps.as_ref().and_then(|t| {
+                t.end_of_pass_write_index
+                    .map(|idx| wgpu::ComputePassTimestampWrites {
+                        query_set: t.query_set,
+                        beginning_of_pass_write_index: None,
+                        end_of_pass_write_index: Some(idx),
+                    })
+            });
+            self.encode_sun_sigma_denoise(encoder, sigma_end_ts);
+        }
         // The edge pixels (a line a frame with `RENDERLAB_VD_EDGE_LOG=<file>`) and the receivers
         // whose level the ladder no longer holds (`stale_levels`), every frame.
         if disk {

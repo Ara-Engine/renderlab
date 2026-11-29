@@ -361,11 +361,19 @@ impl Engine {
             }),
             PRELUDE,
         )?;
-        // RENDERLAB_RT_PRIMARY (measurement, U-FIXED): the RT path on the visibility buffer.
-        let rt_primary = match crate::renderer::primary_ray_gpu::rt_primary_switch() {
-            Some(_) => PrimaryVisibility::VisibilityBuffer,
-            None => PrimaryVisibility::Traced,
-        };
+        // Slice 4: HardwareRt defaults to raster VisibilityBuffer when supported by the
+        // device; set RENDERLAB_RT_PRIMARY=traced for legacy ray-traced primary visibility.
+        let rt_primary =
+            if std::env::var("RENDERLAB_RT_PRIMARY").ok().as_deref() == Some("traced")
+                || !renderer
+                    .device()
+                    .features()
+                    .contains(crate::VISIBILITY_RASTER_FEATURES)
+            {
+                PrimaryVisibility::Traced
+            } else {
+                PrimaryVisibility::VisibilityBuffer
+            };
         if path == RenderPath::HardwareRt {
             renderer.set_primary_visibility(rt_primary)?;
         }

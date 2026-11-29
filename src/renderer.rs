@@ -1346,9 +1346,15 @@ impl Renderer {
         renderer.default_material = Some(material);
         renderer.check_fault()?;
         if traced {
-            // RTDEF2: traced visibility enables TR1 and traced reflections. TR1's
-            // 256/64/32/8 engine budget keeps cold/moving disk shadows at the retained floor.
-            renderer.set_primary_visibility(PrimaryVisibility::Traced)?;
+            // Slice 4: default HardwareRt to raster VisibilityBuffer when supported (saving
+            // ~1.1 ms vs traced camera rays) unless RENDERLAB_RT_PRIMARY=traced is requested.
+            let use_vb = raster_primary
+                && std::env::var("RENDERLAB_RT_PRIMARY").ok().as_deref() != Some("traced");
+            renderer.set_primary_visibility(if use_vb {
+                PrimaryVisibility::VisibilityBuffer
+            } else {
+                PrimaryVisibility::Traced
+            })?;
             renderer.set_soft_shadows(crate::SoftShadows::Interactive);
         } else if hardware.is_none()
             && raster_primary
@@ -3666,6 +3672,9 @@ impl Renderer {
                 if soft && self.view.soft_mode == crate::SoftShadows::Virtual {
                     self.prepare_virtual_sampling();
                 }
+            }
+            if soft {
+                self.write_sun_sigma_frame(camera);
             }
         }
         // P-NRT3: lit traced frames submit their first half (skinning, clusters, shadows,

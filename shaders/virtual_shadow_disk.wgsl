@@ -1363,3 +1363,286 @@ fn vd_settled(at:vec2<u32>,size:vec2<u32>,base:u32)->u32 {
     }
     vd_history[write]=depth_bits|(walks<<9u)|answer;
 }
+
+// ---- Slice 4: 1-SPP SIGMA 1D Clipmap Ray March (vd_sigma_lookup) ----
+// Replaces the 2D (2*VD_R+1)^2 = 225-texel disk mask sweep with a 1D 2D-DDA ray walk along
+// 1 spatiotemporal blue-noise sun disk direction (4 stratified on cuts) through the cached
+// clipmap levels and max-mips, outputting pack2x16float(vec2(vis, pen_world)) into vsm_output
+// for the shared SIGMA denoiser (shaders/sun_sigma.wgsl).
+const VD_SIGMA_SKIP:u32=0xffffffffu;
+
+fn vd_sigma_disk_sample(pixel:vec2<u32>,frame:u32,sample_idx:u32,sample_count:u32)->vec2<f32> {
+    let fp=vec2<f32>(pixel);
+    let ign=fract(52.9829189*fract(dot(fp,vec2<f32>(0.06711056,0.00583715))));
+    let h=vd_hash(pixel.x^(pixel.y*1664525u)^0x9e3779b9u);
+    let j2=f32(h>>8u)*(1.0/16777216.0);
+    let idx=f32(frame&1023u)*f32(sample_count)+f32(sample_idx);
+    let u=fract(vec2<f32>(ign,j2)+idx*vec2<f32>(0.7548776662466927,0.5698402909980532));
+    let r_u=select(u.x,(f32(sample_idx)+u.x)/f32(sample_count),sample_count>1u);
+    let r=sqrt(max(r_u,0.0));
+    let phi=6.283185307179586*u.y;
+    return vec2<f32>(r*cos(phi),r*sin(phi));
+}
+
+fn vd_sigma_test_texel(cell:vec2<i32>,level:u32,texel:f32,origin:vec2<f32>,t_enter:f32,t_exit:f32,margin:f32)->f32 {
+    let i=vsm_index(cell,level);
+    if i==VSM_NONE {return -1.0;}
+    let top=vsm_top_words[i];
+    if top.x==0u {return -1.0;}
+    let height=vsm_height(top);
+    let t_top=height-vd_px.p.z;
+    if t_top<=t_enter {return -1.0;}
+    let c=origin+(vec2<f32>(cell)+vec2<f32>(0.5))*texel;
+    if !vd_above(vec3<f32>(c,height),margin) {return -1.0;}
+    let bits=vsm.misc.x;
+    var t_bot=t_top-VD_THICK*texel;
+    var peel=vec2<u32>(0u);
+    var peel_loaded=false;
+    if t_exit<t_bot {
+        peel=vsm_peel_words[i];
+        peel_loaded=true;
+        if VD_PEEL && peel.x!=0u && (peel.x>>bits==top.x>>bits || (peel.y&1u)!=0u) {
+            t_bot=min(t_bot,vsm_height(peel)-vd_px.p.z);
+        } else {
+            let side=i32(vsm.counts.y*VSM_PAGE);
+            let placement=top.x>>bits;
+            for(var k=0u;k<4u;k+=1u) {
+                let off=vec2<i32>(select(select(0,1,k==0u),-1,k==1u),select(select(0,1,k==2u),-1,k==3u));
+                let nc=cell+off;
+                if any(nc<vec2<i32>(0)) || any(nc>=vec2<i32>(side)) {continue;}
+                let ni=vsm_index(nc,level);
+                if ni==VSM_NONE {continue;}
+                let nw=vsm_top_words[ni];
+                if nw.x!=0u && nw.x>>bits==placement {
+                    t_bot=min(t_bot,vsm_height(nw)-vd_px.p.z-0.5*texel);
+                }
+            }
+        }
+    }
+    if t_exit>=t_bot && t_enter<=t_top {
+        return max(clamp(0.5*(max(t_enter,t_bot)+min(t_exit,t_top)),t_enter,t_top),1e-4);
+    }
+    if VD_PEEL2 {
+        if !peel_loaded {peel=vsm_peel_words[i];}
+        if peel.x!=0u && peel.x>>bits!=top.x>>bits && (peel.y&1u)==0u {
+            let h2=vsm_height(peel);
+            let t2=h2-vd_px.p.z;
+            if t2>t_enter && t_exit>=t2-VD_THICK*texel && vd_above(vec3<f32>(c,h2),margin) {
+                return max(min(t2,t_exit),1e-4);
+            }
+        }
+    }
+    return -1.0;
+}
+
+fn vd_sigma_trace_ray(d_xy:vec2<f32>,ceiling:f32,margin:f32)->f32 {
+    if !vd_px.thin && dot(vd_px.normal,vec3<f32>(d_xy,1.0))<=0.0 {return 0.0;}
+    let p=vd_px.p;
+    let side=i32(vsm.counts.y*VSM_PAGE);
+    let last=vsm.counts.x-1u;
+
+    for(var band_level=vd_px.level;band_level<=last;band_level+=1u) {
+        let lo=select(0.0,vd_band(band_level-1u),band_level>vd_px.level);
+        if lo>=ceiling {break;}
+        let hi=min(ceiling,vd_band(band_level));
+        if hi<=lo {continue;}
+
+        var level=band_level;
+        var texel=vsm_texel(level);
+        var origin=vsm.levels[level].origin.xy;
+        var q0=(p.xy+d_xy*lo-origin)/texel;
+        var q1=(p.xy+d_xy*hi-origin)/texel;
+        var seg_lo=max(min(vec2<i32>(floor(q0)),vec2<i32>(floor(q1))),vec2<i32>(0));
+        var seg_hi=min(max(vec2<i32>(floor(q0)),vec2<i32>(floor(q1))),vec2<i32>(side-1));
+        var skip=any(seg_hi<seg_lo);
+
+        if !skip && vsm_sparse() {
+            vd_cache_pages(level,max(seg_lo-vec2<i32>(1),vec2<i32>(0)),min(seg_hi+vec2<i32>(1),vec2<i32>(side-1)));
+            if vd_any_missing {
+                var fb=level+1u;
+                var found=false;
+                while fb<=last {
+                    let ft=vsm_texel(fb);
+                    let fo=vsm.levels[fb].origin.xy;
+                    let fq0=(p.xy+d_xy*lo-fo)/ft;
+                    let fq1=(p.xy+d_xy*hi-fo)/ft;
+                    let flo=max(min(vec2<i32>(floor(fq0)),vec2<i32>(floor(fq1))),vec2<i32>(0));
+                    let fhi=min(max(vec2<i32>(floor(fq0)),vec2<i32>(floor(fq1))),vec2<i32>(side-1));
+                    if all(flo<=fhi) {
+                        vd_cache_pages(fb,max(flo-vec2<i32>(1),vec2<i32>(0)),min(fhi+vec2<i32>(1),vec2<i32>(side-1)));
+                        if !vd_any_missing {
+                            level=fb;texel=ft;origin=fo;q0=fq0;q1=fq1;seg_lo=flo;seg_hi=fhi;found=true;break;
+                        }
+                    }
+                    fb+=1u;
+                }
+                if !found {skip=true;}
+            }
+        }
+        if !skip && (seg_hi.x-seg_lo.x)+(seg_hi.y-seg_lo.y)>=2 {
+            if vd_mip_max(level,seg_lo,seg_hi)-p.z<=lo {skip=true;}
+        }
+        if skip {continue;}
+
+        var cell=vec2<i32>(floor(q0));
+        let end_cell=vec2<i32>(floor(q1));
+        let dir_t=d_xy/texel;
+        let step_i=vec2<i32>(select(-1,1,dir_t.x>=0.0),select(-1,1,dir_t.y>=0.0));
+        let inv_d=vec2<f32>(
+            select(1e30,1.0/abs(dir_t.x),abs(dir_t.x)>1e-8),
+            select(1e30,1.0/abs(dir_t.y),abs(dir_t.y)>1e-8),
+        );
+        let next_b=vec2<f32>(
+            select(f32(cell.x),f32(cell.x+1),dir_t.x>=0.0),
+            select(f32(cell.y),f32(cell.y+1),dir_t.y>=0.0),
+        );
+        var t_next=vec2<f32>(
+            select(1e30,lo+abs(next_b.x-q0.x)*inv_d.x,abs(dir_t.x)>1e-8),
+            select(1e30,lo+abs(next_b.y-q0.y)*inv_d.y,abs(dir_t.y)>1e-8),
+        );
+        var t_cur=lo;
+        for(var step_n=0u;step_n<18u;step_n+=1u) {
+            let t_exit=min(min(t_next.x,t_next.y),hi);
+            if all(cell>=vec2<i32>(0)) && all(cell<vec2<i32>(side)) {
+                let hit_t=vd_sigma_test_texel(cell,level,texel,origin,t_cur,t_exit,margin);
+                if hit_t>=0.0 {return hit_t;}
+            }
+            if all(cell==end_cell) || t_exit>=hi {break;}
+            t_cur=t_exit;
+            if t_next.x<=t_next.y {
+                cell.x+=step_i.x;
+                t_next.x+=inv_d.x;
+            } else {
+                cell.y+=step_i.y;
+                t_next.y+=inv_d.y;
+            }
+        }
+    }
+
+    // Far occluders above the coarsest level's band: march 1D DDA over max-mip bands.
+    let texel_last=vsm_texel(last);
+    let origin_last=vsm.levels[last].origin.xy;
+    for(var mip=1u;mip<=VD_MIPS;mip+=1u) {
+        let cell_size=texel_last*f32(1u<<mip);
+        let lo=f32(VD_R)*0.5*cell_size/vd_px.slope;
+        if lo>=ceiling {break;}
+        let hi=select(min(ceiling,f32(VD_R)*cell_size/vd_px.slope),ceiling,mip==VD_MIPS);
+        if hi<=lo {continue;}
+        let s=side>>mip;
+        let step=i32(1u<<mip);
+        let q0=(p.xy+d_xy*lo-origin_last)/cell_size;
+        let q1=(p.xy+d_xy*hi-origin_last)/cell_size;
+        let a=max(min(vec2<i32>(floor(q0)),vec2<i32>(floor(q1))),vec2<i32>(0));
+        let b=min(max(vec2<i32>(floor(q0)),vec2<i32>(floor(q1))),vec2<i32>(s-1));
+        if any(b<a) {continue;}
+        if vsm_sparse() {
+            vd_cache_pages(last,a*step,min((b+vec2<i32>(1))*step-vec2<i32>(1),vec2<i32>(side-1)));
+        }
+        let base=vsm_mip_base(last,mip);
+        var cell=vec2<i32>(floor(q0));
+        let end_cell=vec2<i32>(floor(q1));
+        let dir_t=d_xy/cell_size;
+        let step_i=vec2<i32>(select(-1,1,dir_t.x>=0.0),select(-1,1,dir_t.y>=0.0));
+        let inv_d=vec2<f32>(
+            select(1e30,1.0/abs(dir_t.x),abs(dir_t.x)>1e-8),
+            select(1e30,1.0/abs(dir_t.y),abs(dir_t.y)>1e-8),
+        );
+        let next_b=vec2<f32>(
+            select(f32(cell.x),f32(cell.x+1),dir_t.x>=0.0),
+            select(f32(cell.y),f32(cell.y+1),dir_t.y>=0.0),
+        );
+        var t_next=vec2<f32>(
+            select(1e30,lo+abs(next_b.x-q0.x)*inv_d.x,abs(dir_t.x)>1e-8),
+            select(1e30,lo+abs(next_b.y-q0.y)*inv_d.y,abs(dir_t.y)>1e-8),
+        );
+        var t_cur=lo;
+        for(var step_n=0u;step_n<16u;step_n+=1u) {
+            let t_exit=min(min(t_next.x,t_next.y),hi);
+            if all(cell>=vec2<i32>(0)) && all(cell<vec2<i32>(s)) {
+                var stored=0.0;
+                if vsm_sparse() {stored=vsm_mip_at(last,mip,vec2<u32>(cell<<vec2<u32>(mip)));}
+                else {stored=vsm_mips[base+u32(cell.y*s+cell.x)];}
+                let h_mip=fma(stored,vsm.depth.z,vsm.depth.x);
+                let t_mip=h_mip-p.z;
+                if t_mip>t_cur {
+                    let at=cell*step+vec2<i32>(step/2);
+                    let hit_fine=vd_sigma_test_texel(at,last,texel_last,origin_last,t_cur,t_exit,margin);
+                    if hit_fine>=0.0 {return hit_fine;}
+                    let c=origin_last+(vec2<f32>(cell)+vec2<f32>(0.5))*cell_size;
+                    if t_exit>=t_mip-VD_THICK*cell_size && vd_above(vec3<f32>(c,h_mip),margin) {
+                        return max(clamp(0.5*(max(t_cur,t_mip-VD_THICK*cell_size)+min(t_exit,t_mip)),t_cur,t_mip),1e-4);
+                    }
+                }
+            }
+            if all(cell==end_cell) || t_exit>=hi {break;}
+            t_cur=t_exit;
+            if t_next.x<=t_next.y {
+                cell.x+=step_i.x;
+                t_next.x+=inv_d.x;
+            } else {
+                cell.y+=step_i.y;
+                t_next.y+=inv_d.y;
+            }
+        }
+    }
+    return -1.0;
+}
+
+@compute @workgroup_size(8,4) fn vd_sigma_lookup(@builtin(workgroup_id) group:vec3<u32>,@builtin(local_invocation_id) local:vec3<u32>) {
+    let size=textureDimensions(vsm_world);
+    let id=group.xy*VSM_TRACE_TILE+local.xy;
+    if any(id>=size) {return;}
+    let p=vec2<i32>(id);
+    if textureLoad(vsm_tiles,group.xy,0).x==0u {
+        textureStore(vsm_output,p,vec4<u32>(VD_SIGMA_SKIP));
+        return;
+    }
+    let rec=textureLoad(vsm_hit,p,0);
+    let nrm=textureLoad(vsm_normal,p,0);
+    if rec.x==0u || nrm.w==0.0 {
+        textureStore(vsm_output,p,vec4<u32>(VD_SIGMA_SKIP));
+        return;
+    }
+    vd_prepare(id);
+    if !vd_px.valid || vd_px.level==VSM_NONE {
+        textureStore(vsm_output,p,vec4<u32>(pack2x16float(vec2<f32>(1.0,-1.0))));
+        return;
+    }
+    if !vd_px.thin {
+        let n=vd_px.normal;
+        let c=n.z+dot(n.xy,vd_px.centre);
+        let reach=length(n.xy)*vd_px.radius;
+        if c<=-reach {
+            textureStore(vsm_output,p,vec4<u32>(pack2x16float(vec2<f32>(0.0,0.0))));
+            return;
+        }
+    }
+    vd_pl=VSM_NONE;
+    vd_single_page=false;
+    vd_all_missing=false;
+    let ceil_info=vd_ceiling();
+    if ceil_info.height<=0.0 && ceil_info.fine_clear {
+        textureStore(vsm_output,p,vec4<u32>(pack2x16float(vec2<f32>(1.0,-1.0))));
+        return;
+    }
+    let margin=VD_BIAS*vsm_texel(vd_px.level);
+    let frame=u32(vd.size.z);
+    let sample_count=select(1u,4u,vd.size.w<1.0);
+    var vis_sum=0.0;
+    var min_hit_t=1e30;
+    var any_hit=false;
+    for(var s=0u;s<sample_count;s+=1u) {
+        let g=vd_sigma_disk_sample(id,frame,s,sample_count);
+        let d_xy=vd_px.centre+g*vd_px.radius;
+        let hit_t=vd_sigma_trace_ray(d_xy,ceil_info.height,margin);
+        if hit_t>=0.0 {
+            min_hit_t=min(min_hit_t,hit_t);
+            any_hit=true;
+        } else {
+            vis_sum+=1.0;
+        }
+    }
+    let vis=vis_sum/f32(sample_count);
+    let pen_world=select(-1.0,min(min_hit_t*vd_px.radius,60000.0),any_hit);
+    textureStore(vsm_output,p,vec4<u32>(pack2x16float(vec2<f32>(vis,pen_world))));
+}
