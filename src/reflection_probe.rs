@@ -94,6 +94,7 @@ fn shader() -> String {
         "direct_local_diffuse",
         "direct_local_specular",
         "light_is_local",
+        "light_index_is_local",
         "expose",
         "reflection_report",
         "reflection_needs_environment",

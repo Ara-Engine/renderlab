@@ -137,6 +137,7 @@ fn shade(s:Surface, input:SurfaceInput) -> vec3<f32> {
         exposed=min(exposed+local_d+local_s,vec3<f32>(65504.0));
     }
     for(var i=0u;i<light_count();i+=1u) {
+        if use_rdi && light_index_is_local(i) { continue; }
         let light=light_sample(i,input);
         if use_rdi && light_is_local(light) { continue; }
         // The resolved material normal includes normal maps and decals. Keep thin

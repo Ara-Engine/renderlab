@@ -325,18 +325,18 @@ fn tr1_surface(p:vec2<i32>,size:vec2<u32>)->Tr1Surface {
     let uv=bitcast<vec2<f32>>(record.zw);
     var pa=a;var pb=b;var pc=c;
     if tr1_skinned(batch) {pa=tr1_previous_position(batch,i);pb=tr1_previous_position(batch,i+1u);pc=tr1_previous_position(batch,i+2u);}
-    // Preserve MQ1/SK1's exact static arithmetic; both moving consumers read the
-    // same previous transform in the shared placement table (object_motion.wgsl).
-    let x=world_position(receiver_point(a,b,c,vec3<f32>(1.0-uv.x-uv.y,uv)),slot).xyz;
-    let wa=world_position(a,slot).xyz;
-    let n=cross(world_position(b,slot).xyz-wa,world_position(c,slot).xyz-wa);
+    // Preserve MQ1/SK1's exact static arithmetic; load models[slot] once instead of four times.
+    let m=models[slot];
+    let xl=receiver_point(a,b,c,vec3<f32>(1.0-uv.x-uv.y,uv));
+    let x=(m*vec4<f32>(xl,1.0)).xyz;
+    let n=cross((m*vec4<f32>(b-a,0.0)).xyz,(m*vec4<f32>(c-a,0.0)).xyz);
     var px=vec4<f32>(x,1.0);
     var pn=n;
     let placed=motion_rigid(slot);
     let skinned=any(a!=pa)||any(b!=pb)||any(c!=pc);
     if !placed && (skinned || !TR1_REUSE_STILL) {
-        px=world_position(receiver_point(pa,pb,pc,vec3<f32>(1.0-uv.x-uv.y,uv)),slot);
-        pn=cross(world_position(pb,slot).xyz-world_position(pa,slot).xyz,world_position(pc,slot).xyz-world_position(pa,slot).xyz);
+        px=m*vec4<f32>(receiver_point(pa,pb,pc,vec3<f32>(1.0-uv.x-uv.y,uv)),1.0);
+        pn=cross((m*vec4<f32>(pb-pa,0.0)).xyz,(m*vec4<f32>(pc-pa,0.0)).xyz);
     }
     if placed {
         px=motion_previous_world(receiver_point(pa,pb,pc,vec3<f32>(1.0-uv.x-uv.y,uv)),slot);
@@ -494,6 +494,44 @@ fn tr1_restarts(s:Tr1Surface)->bool {
     return tr1_relit(s.point.xyz);
 }
 
+// Slice 5: YCoCg color space + Salvi 2016 AABB clip (zero hue-shift variance clipping).
+fn tr1_rgb_to_ycocg(rgb:vec3<f32>)->vec3<f32> {
+    let co=rgb.r-rgb.b;
+    let t=rgb.b+0.5*co;
+    let cg=rgb.g-t;
+    let y=t+0.5*cg;
+    return vec3<f32>(y,co,cg);
+}
+fn tr1_ycocg_to_rgb(ycc:vec3<f32>)->vec3<f32> {
+    let t=ycc.x-0.5*ycc.z;
+    let g=ycc.z+t;
+    let b=t-0.5*ycc.y;
+    let r=b+ycc.y;
+    return max(vec3<f32>(r,g,b),vec3<f32>(0.0));
+}
+fn tr1_clip_aabb(aabb_min:vec3<f32>,aabb_max:vec3<f32>,q:vec3<f32>)->vec3<f32> {
+    let c=0.5*(aabb_max+aabb_min);
+    let e=0.5*(aabb_max-aabb_min)+vec3<f32>(1e-5);
+    let v=q-c;
+    let u=abs(v/e);
+    let m=max(u.x,max(u.y,u.z));
+    return select(q,c+v/m,m>1.0);
+}
+// Fast outer tap for 5-lobe Catmull-Rom: single integer placement+normal bucket + depth test
+// (avoids tr1_anchor_point, tr1_unpack_normal6 and tr1_second on the 4 outer cross taps).
+fn tr1_fast_outer_tap(t:vec2<i32>,s_id:u32,cur_nbits:u32,expected:f32,dist_tol:f32,size:vec2<u32>,scale:f32)->vec4<f32> {
+    if !tr1_inside(t,size) {return vec4<f32>(0.0);}
+    let a=textureLoad(tr1_anchor_in,t,0).xy;
+    if (a.x&TR1_ID)!=s_id {return vec4<f32>(0.0);}
+    if s_id!=0u {
+        if (a.x&TR1_NORMAL_MASK)!=cur_nbits {return vec4<f32>(0.0);}
+        if abs(bitcast<f32>(a.y)-expected)>dist_tol {return vec4<f32>(0.0);}
+    }
+    let col=textureLoad(tr1_colour_in,t,0);
+    return vec4<f32>(col.xyz*scale,select(0.0,1.0,col.w>0.0));
+}
+var<private> tr1_box_rgb_hi:vec3<f32>;
+
 fn tr1_history(p:vec2<i32>,s:Tr1Surface,size:vec2<u32>)->Tr1History {
     if tr1_restarts(s) {
         var rejected:Tr1History;return rejected;
@@ -520,7 +558,7 @@ fn tr1_history(p:vec2<i32>,s:Tr1Surface,size:vec2<u32>)->Tr1History {
     var lo=vec3<f32>(3.4e38);
     var hi=vec3<f32>(-3.4e38);
     var shown=0u;
-    // The four bilinear taps' colours, for Catmull-Rom's inner taps.
+    // The four bilinear taps' colours, for 5-lobe Catmull-Rom's inner taps.
     var inner=array<vec3<f32>,4>();
     for(var i=0;i<4;i+=1) {
         let o=vec2<i32>(i&1,i>>1u);
@@ -545,26 +583,26 @@ fn tr1_history(p:vec2<i32>,s:Tr1Surface,size:vec2<u32>)->Tr1History {
     h.window=tr1.windows.x;
     if blur>0.0 {h.window=min(h.window,1.0+tr1.windows.w/blur);}
     if shown==4u && (tr1.flags.y&TR1_CATMULL_ROM)!=0u && blur>0.0 {
+        // Slice 5: 5-lobe Catmull-Rom (Filmic SMAA / UE5 TSR): 4 inner taps already loaded +
+        // 4 cardinal outer cross taps (drops the 4 ~1% corners, cutting outer loads 3x).
         let wx=tr1_catmull_rom(f.x);let wy=tr1_catmull_rom(f.y);
-        var sharp=vec3<f32>(0.0);
-        var outer=true;
-        for(var i=0;i<16 && outer;i+=1) {
-            let o=vec2<i32>(i&3,i>>2u)-vec2<i32>(1);
-            var c=vec3<f32>(0.0);
-            if all(o>=vec2<i32>(0)) && all(o<=vec2<i32>(1)) {
-                c=inner[o.y*2+o.x];
-            } else {
-                let x=tr1_tap(base+o,s,expected,size);
-                outer=x.w>0.0;
-                c=x.xyz*scale;
-            }
-            sharp=fma(c,vec3<f32>(wx[i&3]*wy[i>>2u]),sharp);
-        }
-        if outer {
+        let cur_n=select(s.previous_normal,-s.previous_normal,s.side==0u);
+        let cur_nbits=select(0u,tr1_pack_normal6(cur_n),s.id!=0u);
+        let dist_tol=0.04*expected+4.0*tr1.previous_eye.w*expected;
+        let nx=base.x+select(0,1,f.x>=0.5);
+        let ny=base.y+select(0,1,f.y>=0.5);
+        let t_l=tr1_fast_outer_tap(vec2<i32>(base.x-1,ny),s.id,cur_nbits,expected,dist_tol,size,scale);
+        let t_r=tr1_fast_outer_tap(vec2<i32>(base.x+2,ny),s.id,cur_nbits,expected,dist_tol,size,scale);
+        let t_t=tr1_fast_outer_tap(vec2<i32>(nx,base.y-1),s.id,cur_nbits,expected,dist_tol,size,scale);
+        let t_b=tr1_fast_outer_tap(vec2<i32>(nx,base.y+2),s.id,cur_nbits,expected,dist_tol,size,scale);
+        if t_l.w>0.0 && t_r.w>0.0 && t_t.w>0.0 && t_b.w>0.0 {
+            let wx_mid=wx.y+wx.z;
+            let wy_mid=wy.y+wy.z;
+            let w_tot=wx_mid*wy_mid+(wx.x+wx.w)*wy_mid+wx_mid*(wy.x+wy.w);
+            var sharp=inner[0]*(wx.y*wy.y)+inner[1]*(wx.z*wy.y)+inner[2]*(wx.y*wy.z)+inner[3]*(wx.z*wy.z);
+            sharp=(sharp+t_l.xyz*(wx.x*wy_mid)+t_r.xyz*(wx.w*wy_mid)+t_t.xyz*(wx_mid*wy.x)+t_b.xyz*(wx_mid*wy.w))/max(w_tot,1e-5);
             h.colour=clamp(sharp,lo,hi);
             h.window=min(tr1.windows.x,tr1.starts.x);
-            // P-FLICKER: Catmull-Rom's own blur still varies with f, so its window follows the
-            // same rule as bilinear's, with its own budget (0: the fixed window).
             if tr1.resample.x>0.0 {h.window=min(h.window,1.0+tr1.resample.x/blur);}
         }
     }
@@ -583,41 +621,48 @@ fn tr1_history(p:vec2<i32>,s:Tr1Surface,size:vec2<u32>)->Tr1History {
     // Flat-interior proximity window cap around movers; static geometric/texture edges keep
     // full history window (`tr1_mover_window == tr1.windows.x`).
     h.window=min(h.window,tr1_mover_window);
-    // MQ1: clamp continued history to this frame's 3x3 range where required, and cap weight
-    // when clamped so a single clamped frame never freezes at full history weight. Static
-    // receivers near movers or in swept sun shadows use a padded same-surface box so moving
-    // shadows and contact reflections clear immediately without boiling smooth reflections.
+    // Slice 5: YCoCg Salvi AABB variance clip (zero hue-shift on moving shadows/emitters/movers).
     if tr1_box_active {
-        let clamped=clamp(h.colour,tr1_box_lo,tr1_box_hi);
-        if any(clamped!=h.colour) {
-            h.colour=clamped;
+        let h_ycc=tr1_rgb_to_ycocg(h.colour);
+        let clipped_ycc=tr1_clip_aabb(tr1_box_lo,tr1_box_hi,h_ycc);
+        if any(clipped_ycc!=h_ycc) {
+            h.colour=tr1_ycocg_to_rgb(clipped_ycc);
             h.weight=min(h.weight,max(tr1.starts.y,1.0));
         }
     } else if tr1_soft_box {
         var box_lo=tr1_box_lo;
         var box_hi=tr1_box_hi;
+        var rgb_hi=tr1_box_rgb_hi;
         var have_box=s.id==tr1_self;
-        // During global moving-emitter relights (mover_meta.z != 0), also clamp the retained
-        // background surface on silhouette pixels to its own same-object 3x3 range so vacated
-        // shadow boundaries never leave a 1-pixel bright ghost ridge along foreground edges.
         if !have_box && tr1.mover_meta.z!=0u && s.id!=0u {
-            box_lo=vec3<f32>(3.4e38);box_hi=vec3<f32>(-3.4e38);
+            var m1=vec3<f32>(0.0);var m2=vec3<f32>(0.0);var cnt=0.0;
+            box_lo=vec3<f32>(3.4e38);box_hi=vec3<f32>(-3.4e38);rgb_hi=vec3<f32>(0.0);
             for(var i=0;i<9;i+=1) {
                 if tr1_ring(i)!=s.id {continue;}
                 let t=p+vec2<i32>(i%3,i/3)-vec2<i32>(1);
                 if !tr1_inside(t,size) {continue;}
                 let c=textureLoad(tr1_sample,tr1_map(t),0).xyz;
-                box_lo=min(box_lo,c);box_hi=max(box_hi,c);have_box=true;
+                let ycc=tr1_rgb_to_ycocg(c);
+                m1+=ycc;m2+=ycc*ycc;cnt+=1.0;
+                box_lo=min(box_lo,ycc);box_hi=max(box_hi,ycc);
+                rgb_hi=max(rgb_hi,c);have_box=true;
+            }
+            if have_box && cnt>0.0 {
+                let mu=m1/cnt;
+                let sig=sqrt(max(m2/cnt-mu*mu,vec3<f32>(0.0)));
+                box_lo=max(box_lo,mu-sig*1.75);
+                box_hi=min(box_hi,mu+sig*1.75);
             }
         }
         if have_box {
-            let pad=max(box_hi*0.04,vec3<f32>(8e-4));
-            let clamped=clamp(h.colour,max(box_lo-pad,vec3<f32>(0.0)),box_hi+pad);
-            if any(clamped!=h.colour) {
-                // On large moving-emitter relight jumps (>35% outside the current 3x3) on flat
-                // interior pixels (or a retained background silhouette surface), drop stale history cleanly.
-                let big_jump=(tr1_box_flat || s.id!=tr1_self) && tr1.mover_meta.z!=0u && any(abs(h.colour-clamped)>max(box_hi*0.35,vec3<f32>(0.02)));
-                h.colour=clamped;
+            let luma_hi=max(max(rgb_hi.r,rgb_hi.g),rgb_hi.b);
+            let pad=vec3<f32>(max(luma_hi*0.04,8e-4));
+            let h_ycc=tr1_rgb_to_ycocg(h.colour);
+            let clipped_ycc=tr1_clip_aabb(box_lo-pad,box_hi+pad,h_ycc);
+            if any(clipped_ycc!=h_ycc) {
+                let clamped_rgb=tr1_ycocg_to_rgb(clipped_ycc);
+                let big_jump=(tr1_box_flat || s.id!=tr1_self) && tr1.mover_meta.z!=0u && any(abs(h.colour-clamped_rgb)>max(rgb_hi*0.35,vec3<f32>(0.02)));
+                h.colour=clamped_rgb;
                 h.weight=select(min(h.weight,1.0),0.0,big_jump);
             }
         }
@@ -794,8 +839,8 @@ fn tr1_sample_normal(q:vec2<i32>,id:u32)->vec3<f32> {
     let n=cross(world_position(tr1_position(batch,i+1u),slot).xyz-wa,world_position(tr1_position(batch,i+2u),slot).xyz-wa);
     return n*inverseSqrt(max(tr1_dot(n,n),1e-30));
 }
-// The 5x5 start (tent radius 3 pixels, about 18 effective samples on an open surface): the
-// weighted mean and its effective sample count; zero weight when no sample passes.
+// Slice 5: crisp 3x3 geometry-locked disocclusion start (Slices 1-4 already denoise GI, DI,
+// reflections and sun shadows pre-albedo, eliminating the 25-tap 150-vertex-fetch 5x5 loop).
 fn tr1_wide_start(p:vec2<i32>,s:Tr1Surface,size:vec2<u32>)->vec4<f32> {
     let pixel_w=tr1.previous_eye.w*s.distance;
     let reach=4.0*pixel_w;
@@ -804,18 +849,20 @@ fn tr1_wide_start(p:vec2<i32>,s:Tr1Surface,size:vec2<u32>)->vec4<f32> {
     var sum=vec3<f32>(0.0);
     var w1=0.0;
     var w2=0.0;
-    for(var i=0;i<25;i+=1) {
-        let o=vec2<i32>(i%5,i/5)-vec2<i32>(2);
+    for(var i=0;i<9;i+=1) {
+        if tr1_ring(i)!=s.id {continue;}
+        let o=vec2<i32>(i%3,i/3)-vec2<i32>(1);
         let t=p+o;
-        if !tr1_inside(t,size) || tr1_sample_id(t)!=s.id {continue;}
-        if any(o!=vec2<i32>(0)) {
+        if !tr1_inside(t,size) {continue;}
+        if i!=4 {
             let tp=tr1_sample_point(t,s.id);
             let diff=tp-s.point.xyz;
+            if tr1_dot(diff,diff)>max_d2 || abs(tr1_dot(s.normal,diff))>reach {continue;}
             let tn_raw=tr1_sample_normal(t,s.id);
             let tn=select(tn_raw,-tn_raw,tr1_dot(tn_raw,tp-tr1.current_eye.xyz)>0.0);
-            if tr1_dot(diff,diff)>max_d2 || abs(tr1_dot(s.normal,diff))>reach || tr1_dot(cur_n,tn)<0.88 {continue;}
+            if tr1_dot(cur_n,tn)<0.88 {continue;}
         }
-        let d=abs(vec2<f32>(o)+tr1.jitter.xy)/3.0;
+        let d=abs(vec2<f32>(o)+tr1.jitter.xy)/1.85;
         let w=max(1.0-d.x,0.0)*max(1.0-d.y,0.0);
         sum=fma(textureLoad(tr1_sample,t,0).xyz,vec3<f32>(w),sum);
         w1+=w;w2=fma(w,w,w2);
@@ -890,7 +937,6 @@ fn tr1_store_single(p:vec2<i32>,s:Tr1Surface,film:vec4<f32>) {
     tr1_same_grid=all(samples==size);
     tr1_ratio=select(vec2<f32>(samples)/vec2<f32>(size),vec2<f32>(1.0),tr1_same_grid);
     tr1_here=vec2<i32>(id.xy);
-    tr1_anchor_prepare();
     // This frame's placements over the 10x10 tile, two loads per invocation at most.
     let corner=vec2<i32>(group.xy*8u)-vec2<i32>(1);
     for(var k=lane;k<100u;k+=64u) {
@@ -901,8 +947,7 @@ fn tr1_store_single(p:vec2<i32>,s:Tr1Surface,film:vec4<f32>) {
     if any(id.xy>=size) {return;}
     let p=vec2<i32>(id.xy);
     tr1_local=p-corner-vec2<i32>(1);
-    let s=tr1_surface(p,size);
-    tr1_self=s.id;
+    tr1_self=tr1_ring(4);
     tr1_subpixel_crease=false;
     // A silhouette pixel: some 3x3 sample of this frame shows another surface. The other
     // surface is the nearest such sample's (edge neighbours before corners).
@@ -914,8 +959,21 @@ fn tr1_store_single(p:vec2<i32>,s:Tr1Surface,film:vec4<f32>) {
     for(var i=0;i<9;i+=1) {
         let v=tr1_ring(i);
         if v!=0u && v!=tested {tested=v;tr1_near_skin=tr1_near_skin || tr1_moving(v-1u);}
-        if v!=s.id && (other<0 || (i%2==1 && other%2==0)) {other=i;}
+        if v!=tr1_self && (other<0 || (i%2==1 && other%2==0)) {other=i;}
     }
+    // Slice 5: early fast-exit for open constant-color sky interior (zero matrix / surface work).
+    if other<0 && tr1_self==0u && tr1.background.w!=0.0 && tr1.flags.z==0u {
+        let bg=vec4<f32>(quantizeToF16(tr1.background.xyz),tr1.windows.x);
+        textureStore(tr1_anchor_out,p,vec4<u32>(0u,0u,0u,0u));
+        textureStore(tr1_colour_out,p,bg);
+        if !TR1_LAYER_BIT {textureStore(tr1_layer_out,p,vec4<u32>(TR1_NONE,0u,0u,0u));}
+        textureStore(tr1_output,p,vec4<f32>(bg.xyz,1.0));
+        return;
+    }
+    if tr1_self!=0u || other>=0 {
+        tr1_anchor_prepare();
+    }
+    let s=tr1_surface(p,size);
     // SK1: a character that left this pixel is not a still silhouette missed by
     // this frame's sample. Retire its retained slot and mark `tr1_near_skin`
     // before `tr1_box_applies` so vacated pixels clamp immediately.
@@ -932,18 +990,27 @@ fn tr1_store_single(p:vec2<i32>,s:Tr1Surface,film:vec4<f32>) {
     // between foreground and background objects): safe for large relight-jump history drops.
     tr1_box_flat=tr1_soft_box && !tr1_box_active && other<0 && s.id!=0u;
     if tr1_box_active || tr1_soft_box {
-        tr1_box_lo=vec3<f32>(3.4e38);tr1_box_hi=vec3<f32>(-3.4e38);
-        var flat=tr1_box_flat;
+        // Slice 5: YCoCg 3x3 neighborhood moments + variance AABB without 8x vertex-buffer normal loads.
+        var m1=vec3<f32>(0.0);var m2=vec3<f32>(0.0);var cnt=0.0;
+        var min_ycc=vec3<f32>(3.4e38);var max_ycc=vec3<f32>(-3.4e38);
+        var rgb_lo=vec3<f32>(3.4e38);var rgb_hi=vec3<f32>(-3.4e38);
         for(var i=0;i<9;i+=1) {
             let t=p+vec2<i32>(i%3,i/3)-vec2<i32>(1);
             if !tr1_inside(t,size) {continue;}
             if !tr1_box_active && tr1_ring(i)!=s.id {continue;}
-            if !tr1_box_active && i!=4 && abs(tr1_dot(s.normal,tr1_sample_normal(tr1_map(t),s.id)))<0.92 {flat=false;continue;}
             let c=textureLoad(tr1_sample,tr1_map(t),0).xyz;
-            tr1_box_lo=min(tr1_box_lo,c);tr1_box_hi=max(tr1_box_hi,c);
+            let ycc=tr1_rgb_to_ycocg(c);
+            m1+=ycc;m2+=ycc*ycc;cnt+=1.0;
+            min_ycc=min(min_ycc,ycc);max_ycc=max(max_ycc,ycc);
+            rgb_lo=min(rgb_lo,c);rgb_hi=max(rgb_hi,c);
         }
-        tr1_box_flat=flat;
-        if tr1_soft_box && !tr1_box_active && (!flat || any(tr1_box_hi-tr1_box_lo>max(tr1_box_hi*0.25,vec3<f32>(2e-3)))) {
+        let mu=m1/max(cnt,1.0);
+        let sig=sqrt(max(m2/max(cnt,1.0)-mu*mu,vec3<f32>(0.0)));
+        let gamma=select(1.75,1.25,tr1_box_active);
+        tr1_box_lo=max(min_ycc,mu-sig*gamma);
+        tr1_box_hi=min(max_ycc,mu+sig*gamma);
+        tr1_box_rgb_hi=rgb_hi;
+        if tr1_soft_box && !tr1_box_active && (!tr1_box_flat || any(rgb_hi-rgb_lo>max(rgb_hi*0.25,vec3<f32>(2e-3)))) {
             tr1_mover_window=tr1.windows.x;
         }
     }

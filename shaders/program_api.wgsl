@@ -176,6 +176,7 @@ fn direct_local_diffuse(n:vec3<f32>) -> vec3<f32> { return vec3<f32>(0.0); }
 fn direct_local_specular(input:SurfaceInput, n:vec3<f32>, v:vec3<f32>, base:vec3<f32>, metal:f32, rough:f32) -> vec3<f32> { return vec3<f32>(0.0); }
 // ---- end of direct local ReSTIR DI ----
 fn light_is_local(s:LightSample) -> bool { return lights[s.index].kind.x!=0u; }
+fn light_index_is_local(i:u32) -> bool { return lights[rl_light_index(i)].kind.x!=0u; }
 
 // Unexposed environment irradiance (lux) around n: the prepared diffuse field, or pi
 // times the constant environment.

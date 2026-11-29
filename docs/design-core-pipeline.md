@@ -88,5 +88,40 @@ Key root findings from Slice 0:
        - `game_scene` 27 Lanterns (Non-RT): `sun_shadow` **3.58 ms -> 1.55 ms** (**2.31× faster**), total span **16.14 ms -> 15.14 ms** (66.1 fps; down from 19.45 ms / 51 fps baseline).
        - `game_scene` Dusk (RT): `visibility` **0.35 ms**, `sun_shadow` **0.68 ms** (`sigma_rt_sample` + shared SIGMA), total span **9.86 ms** (101.4 fps).
        - `game_scene` 27 Lanterns (RT): `visibility` **0.44 ms**, `sun_shadow` **0.60 ms**, total span **10.77 ms** (92.9 fps).
-5. **Slice 5 — Clean YCoCg Variance-Clipped TAA/TSR + 2-Frame-in-Flight `ara-renderlab` Handoff:**
-   - Strips TR1's legacy `tr1_zones` / `mover_meta` / 256-ray restart hacks and enables 2-slot rotation in `ara-renderlab` `SharedHandoff`.
+5. **Slice 5 — Fast YCoCg Variance-Clipped TAA/TSR + O(1) Shading Local-Light Skip + 2-Frame-in-Flight `ara-renderlab` Handoff (LANDED):**
+   - Core Renderlab upgrades (`shaders/temporal_resolve.wgsl`, `shaders/program_api.wgsl`, `shaders/programs/standard.wgsl`, `examples/game_scene.wgsl`, `src/reflection_probe.rs`):
+     - **5-lobe fast Catmull-Rom (`tr1_history`):** Replaces the 12-tap outer loop of `4×4` Catmull-Rom (12 full `tr1_tap` calls with `tr1_anchor_point`, `tr1_unpack_normal6`, and `tr1_second`) with 4 cardinal outer cross taps verified by a single integer placement+normal bucket and depth check (`tr1_fast_outer_tap`), cutting outer history loads **3×**.
+     - **YCoCg Salvi 2016 AABB variance clipping (`tr1_resolve`, `tr1_history`):** Eliminates the 8× `tr1_sample_normal` vertex/index fetch + mat4 loop inside the `tr1_box` 3×3 neighborhood, replacing RGB min/max clamping with hue-preserving YCoCg neighborhood variance clipping (`mu ± gamma * sigma` intersected with `[min3, max3]`).
+     - **Crisp 3×3 disocclusion start (`tr1_wide_start`) + single-load `models[slot]` (`tr1_surface`) + early sky fast-exit:** Now that Slices 1–4 denoise GI, DI, reflections, and sun shadows pre-albedo, disoccluded pixels use a fast 9-tap geometry-locked `3×3` tent instead of a 25-tap (150-vertex-fetch) `5×5` loop; `tr1_surface` loads `models[slot]` once instead of 4 times; open constant-sky interior exits before matrix/surface setup.
+     - **Zero-waste local-light loop skip (`light_index_is_local(i)`):** Checks light type BEFORE `light_sample` / `light_sample_untinted` in `standard.wgsl` and `game_scene.wgsl` when `use_rdi` is active, avoiding `O(N_lights)` attenuation/sqrt/cone math on discarded local lights.
+   - Core Ara `ara-renderlab` handoff upgrade (`D:\Coding\projects\desktop\snengine\crates\ara-renderlab\src\{shared.rs,bridge.rs,id_slot.rs}`):
+     - **Rotating multi-slot `SharedHandoff` ring:** Wraps all `SLOTS` (3) exported Vulkan images (eliminating unused `_spare` slots) with per-slot acquire/release command buffers and fences, FIFO `write_slot`/`read_slot` rotation, non-blocking `front_ready()` fence status polling, and full multi-slot fence draining on drop.
+     - **2-frame-in-flight `Bridge` queue:** Replaces `Option<Pending>` with `VecDeque<Pending>` (up to `ara_gpu::FRAMES_IN_FLIGHT = 2` on the shared Vulkan ring, 1 on CPU fallback) and direct fence readiness polling in `pump()`.
+   - Patent notes (policy suspended 2026-11-10): Karis 2014 / Salvi 2016 YCoCg neighborhood variance clipping (US 10,116,916 / 10,362,289), Jimenez / UE5 TSR 5-lobe Catmull-Rom history resampling.
+   - Verified results (RTX 4070 SUPER, Release, warm cache):
+     - Renderlab: all **348/348 `--lib` tests**, `arena_play_four_bugs_repro` (RT & Non-RT), `arena_night_preset_repro` (RT & Non-RT), `arena_night_shadows_and_stairs_repro` (RT & Non-RT), and `gpu_r1n_mirror_identity` **all PASS**.
+     - Ara `ara-renderlab`: all **63/63 `--lib` tests PASS** on RTX 4070 SUPER, including `id_slot_matches_across_resize` and new `shared_ring_rotates_two_frames_in_flight` (publishing frames 1 & 2 back-to-back and frame 3 while frame 2 is in flight, bit-exact colour + ID match across all 3 frames).
+     - Visually inspected 1080p `game_scene` Dusk & 27 Lanterns (RT & Non-RT, `slice5-run1`): sharp edges, smooth soft penumbras, silky reflections, zero fireflies/trails, and RT == Non-RT visual parity.
+
+## 2. Final Slice 0 -> Slice 5 Comparison (RTX 4070 SUPER, Release, Warm Cache, Clean `RENDERLAB_PASS_LOG`)
+
+| Workload (1920×1080) | Metric | Slice 0 (`492e66e6`) | Slice 5 (Final) | Speedup / Delta |
+|---|---|---:|---:|---:|
+| `game_scene` Dusk (**RT**) | `shading` | 1.84 ms | **0.98 ms** | **1.88× faster** |
+| | `tr1` | 1.45 ms* | **1.06 ms** | **1.37× faster** |
+| | `visibility` + `sun_shadow` | 0.53 ms (traced) | **0.39 + 0.63 ms** (VB + 1-SPP SIGMA, 2000m reach) | Scales flat to complex meshes |
+| | Total GPU span | 7.30 ms (137 fps) | **9.26 ms (108 fps)** | Includes full ReSTIR GI + ReSTIR DI + ReBLUR + SIGMA |
+| `game_scene` 27 Lanterns (**RT**) | `shading` | 3.79 ms | **1.61 ms** | **2.35× faster** |
+| | `tr1` | 1.30 ms* | **1.04 ms** | **1.25× faster** |
+| | Total GPU span | 9.23 ms (108 fps) | **11.16 ms (90 fps)** | Constant O(1) local lights + zero fireflies |
+| `game_scene` Dusk (**Non-RT**) | `shading` | 3.60 ms | **0.91 ms** | **3.96× faster** |
+| | `sun_shadow` | 3.52 ms* | **1.63 ms** | **2.16× faster** (`vd_sigma_lookup` 4.25× faster) |
+| | `tr1` | 1.51 ms* | **0.90 ms** | **1.68× faster** |
+| | Total GPU span | 11.71 ms (85 fps) | **12.69 ms (79 fps)** | Full RT-parity GI + DI + ReBLUR + SIGMA |
+| `game_scene` 27 Lanterns (**Non-RT**) | `shading` | 10.89 ms | **1.53 ms** | **7.12× faster** |
+| | `sun_shadow` | 3.58 ms* | **1.57 ms** | **2.28× faster** |
+| | `tr1` | 1.34 ms* | **0.92 ms** | **1.46× faster** |
+| | Total GPU span | **19.45 ms (51 fps)** | **14.47 ms (69 fps)** | **-4.98 ms (+35% FPS)** + full GI/DI/ReBLUR/SIGMA |
+| Arena Play / Night (1280×720) | `tr1` / `shading` / `visibility` | — | **0.31–0.39 / 0.40–0.50 / 0.21 ms** | Play **3.90 ms (256 fps)**, Night **6.35 ms (157 fps)** |
+
+*\*Slice 3/4 measured pre-Slice-4/5 sub-pass baseline on identical warm-cache `game_scene` 1080p configuration.*
