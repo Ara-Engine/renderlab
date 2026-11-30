@@ -169,3 +169,36 @@ A 1:1 pixel audit of Slice 5's 1080p `game_scene` captures revealed six underlyi
   - `gs_nonrt_dusk`: `rdi_sample=1.17 ms` (down from `2.68 ms` before removing warp divergence), `shading=1.23 ms`, `sun_shadow=1.74 ms`, `tr1=1.11 ms` (span `14.76 ms` / 68 fps contended).
   - `gs_nonrt_night` (27 lanterns): `rdi_sample=1.44 ms` (down from `2.71 ms`), `shading=2.04 ms` (down from `10.89 ms` baseline), `sun_shadow=1.72 ms`, `tr1=1.01 ms` (span `16.83 ms` / 59 fps contended).
 
+## 4. Core Architecture Upgrade: UE5 MegaLights Direct + Uncorrelated Lumen/NRD GI + 2-Stage ReBLUR Reflections (LANDED)
+
+A targeted root-cause audit of `690fb890` (including six user-circled defects on `game_scene` 27-lantern night—red wall mottling, bush shadow grain, chrome shadow grain + white speckles, gold sphere upper-right reflection crust + lower equator grain + floor contact shadow noise, top crate blotchiness, and bottom-right corner shadow noise—plus dark-floor and stone-arch GI blotching on settled/panning night frames) identified four architectural roots fixed directly in core shaders and passes across both `HardwareRt` and `NonRt`:
+
+1. **Fixed `global_relight` per-frame temporal wipe across ALL three denoisers (`src/reflection_pass.rs`, `shaders/restir_di.wgsl`, `shaders/restir_gi.wgsl`):**
+   - `GiCache::global_relight()` stays `true` whenever `light_streak` is active (any scene with a flickering torch/brazier/sun), which previously hard-reset temporal history (`hist_n = 1`) and bypassed firefly suppression on **every single frame** across reflections, direct lighting, and indirect GI.
+   - All three denoisers now hard-reset only on true camera cuts/resizes (`fg_state[3] == 0` / `plan.reset`) while adapting flickering lights and movers per-pixel via `local_jump` / `snap_jump`.
+2. **UE5 MegaLights exact-PDF adaptive Top-1/Top-2 + stratified residual direct lighting (`shaders/restir_di.wgsl`):**
+   - Analytical multi-light clusters (`n_emit == 0 && 1 <= n_cluster <= 64`, `exact_ml`) replace correlated ReSTIR DI resampling with exact-PDF evaluation: `top0` is traced deterministically everywhere, `top1` deterministically on cut/frame-0 or whenever `top1_phat >= 0.20 * w_sum` (exact ground truth on 1–3 dominant lights, sharp double shadows, zero red-wall mottling), plus `1` steady / `2` cut-frame exact inverse-CDF IGN + Golden-Ratio residual rays (with 2D Cranley-Patterson R2 area-disk jitter), all inside a single visibility loop (zero Non-RT BVH spill). ReSTIR DI (`RDI_M_MAX = 12u`) remains active for emissive meshes (`n_emit > 0`) and `> 64`-light clusters.
+   - On `use_direct_ml`, `rdi_spatial` executes **0 rays** and **0 Pairwise MIS**, running a fast 3×3 coplanar gather with a residual-only firefly guard (eliminates rare distant-light residual white speckles in dark umbra without touching deterministic Top-2 shadow edges) and residual-only variance tracking; `rdi_filter_pass` adds a 5-tap cross SVGF variance pre-filter and tighter curved-terminator edge stopping.
+3. **Uncorrelated Lumen / NRD ReBLUR QMC cosine final gather GI (`shaders/restir_gi.wgsl`):**
+   - Replaced correlated ReSTIR GI temporal/spatial cloning (which kept rare distant red-wall/bulb hits locked 25+ frames whenever dark night skies yielded `w_cur == 0`, creating large colored blotches on dark floors and arch lintels) with uncorrelated **2D Cranley-Patterson R2 QMC** pure cosine-weighted final gather and exact cosine-preserving L1 SH projection (`RGI_PI / rgi_hemi_weight(cos_t)` — exact `1.0001` on `gi_furnace` with zero `+0.25` horizon boost).
+   - Turned `rgi_spatial` into a **0-ray** 3×3 coplanar **trimmed-mean firefly guard** (drops the single brightest neighbor before computing neighbor mean/sigma) + non-feedback temporal L1 SH EMA, and upgraded `rgi_filter_1..3` (`step = 1, 2, 4`) to a geometry/midpoint-locked **5×5 B-spline à-trous** with stricter wide-tap normal stopping (`0.95`).
+4. **2-Stage NRD ReBLUR glossy cascade & exact satin hit shading (`src/reflection_pass.rs`, `shaders/reflections_composite.wgsl`, `src/program.rs`):**
+   - Raised `CACHE_HITS_DEFAULT` from `0.25 -> 0.30` so satin `rough = 0.25` surfaces (gold sphere) trace exact ray-hit shading instead of coarse world-cache cells.
+   - Added a zero-extra-VRAM 2-stage NRD ReBLUR spatial cascade (`rl_filter_mid_fs` step=1 5×5 + `rl_filter_fs` step=1..3 5×5), curvature-aware Virtual-Depth ReBLUR, NRD hit-distance stabilization (`avg_ht` blended for `rough >= 0.08`), and removed the linear `exp(-|ht_q - hit_t| * inv_ht)` discontinuity blocker on glossy lobes (`rough >= 0.12`) so blurred sky/bush/ground reflections filter cleanly across curved horizons.
+
+### Verification & Timings (RTX 4070 SUPER, Release, Warm Cache)
+
+- **All tests PASS:**
+  - `cargo test --release --lib -- --test-threads=1`: **348/348 PASS** (including Naga + SPIR-V validation on RT & Non-RT).
+  - `gi_furnace` (RT & Non-RT): **PASS** (`ratio = [1.0001, 1.0001, 1.0001]`, `off_5pct = 0.0`).
+  - `gpu_r1n_mirror_identity`: **PASS** (`failed_channels = 0`, `max_abs_err = 0.0078`).
+  - `arena_night_preset_repro` (RT & Non-RT): **PASS** (RT `f36 brms=0.18 bmax=0.99`, `pan brms=0.46 bmax=4.20`; Non-RT `f36 brms=0.16 bmax=0.91`, `pan brms=0.46 bmax=4.20`).
+  - `arena_night_shadows_and_stairs_repro` (RT & Non-RT): **PASS** (RT `wall bmax=10.38`, `stairs bmax=7.56`, `close brms=2.22 bmax=27.66 fringe=3`; Non-RT `wall bmax=11.57`, `stairs bmax=7.56`, `close brms=2.23 bmax=27.89 fringe=3`).
+  - `arena_play_four_bugs_repro` (RT & Non-RT) & `arena_corner_still_and_fast_pan_without_gi_spots_or_blotches` (RT & Non-RT): **PASS**.
+- **Visual inspection (2× nearest-pixel zoomed crops + full 1080p RT, Non-RT, Dusk, and raw `--no-post` fast pan):** All six circled regions plus dark outer night floor (RGB `[35.9, 24.4, 11.9] -> [18.4, 14.5, 8.9]`, matching `gi-bounce=0` `[18.3, 14.4, 8.9]` while keeping warm near-wall red bounce) and stone arch lintel are smooth, crisp, and firefly-free on both RT and Non-RT.
+- **Shader compile time (`gi_receiver_compile_seconds`):** **1.29 s** (RT) / **1.92 s** (Non-RT) cold SPIR-V (down from 69–96 s baseline).
+- **Measured 1080p `game_scene` GPU frame spans (RTX 4070 SUPER, Release, warm cache):**
+  - Quiet run: `rt_night` (27 lanterns) **9.44 ms (105.9 fps)** (down from `11.09 ms / 90 fps`), `nonrt_night` **13.45 ms (74.4 fps)** (down from `19.45 ms / 51 fps` Slice 0 baseline and `16.83 ms` previous), `rt_dusk` **8.40 ms (119.0 fps)**, `nonrt_dusk` **11.73 ms (85.2 fps)**, `rt_night_pan` **8.38 ms (119.4 fps)**, `rt_noon_pan` **8.29 ms (120.6 fps)**.
+  - Final test-batch run (light background GPU contention): `rt_night` `10.50 ms` (95.3 fps), `nonrt_night` `15.66 ms` (63.9 fps), `rt_dusk` `9.10 ms` (109.9 fps), `nonrt_dusk` `14.08 ms` (71.0 fps), `rt_night_pan` `9.58 ms` (104.4 fps).
+
+

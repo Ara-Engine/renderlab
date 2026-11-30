@@ -17,7 +17,7 @@
 
 const RGI_PI:f32=3.141592653589793;
 const RGI_TAU:f32=6.283185307179586;
-const RGI_JACOBIAN_MAX:f32=3.0;
+const RGI_JACOBIAN_MAX:f32=2.0;
 const RGI_CONE:f32=0.45764912225414734;
 const RGI_TEMPORAL_M_MAX:u32=8u;
 
@@ -161,28 +161,27 @@ fn rgi_load_res(bank:u32,idx:u32,half_px:u32)->RgiReservoir {
     );
 }
 
-// Exact L1-SH-matched hemisphere PDF: p(d) = (0.25 + 0.5 * cos_theta) / PI = 0.5*uniform + 0.5*cosine.
-// Because L1 SH irradiance evaluates (0.25 + 0.5 * cos_theta) * L * W, W_0 = PI / (0.25 + 0.5*cos_theta)
-// in [4.19, 12.57] gives EXACT PI * L at every ray angle on uniform sky/furnace (zero angle variance!).
+// L1 SH irradiance gain at angle cos_theta: E_L1(n) = (0.25 + 0.5 * cos_theta) * val.
+// Used ONLY to normalize cosine-weighted samples into L1 SH so E_L1(n) == L * W * cos_theta
+// identically (exact 1.0 on gi_furnace AND exact cos_theta -> 0 falloff on grazing walls!).
 fn rgi_hemi_weight(cos_theta:f32)->f32 {
     return 0.25+0.5*max(cos_theta,0.0);
 }
 
+// True physical Lambertian cosine target PDF (zero fake +0.25 horizon boost on grazing walls!).
 fn rgi_target_pdf(radiance_exp:vec3<f32>,d:vec3<f32>,n_v:vec3<f32>)->f32 {
     let c=dot(d,n_v);
     if c<=1e-4 {return 0.0;}
     let lum=fg_luminance(max(radiance_exp,vec3<f32>(0.0)));
     if lum<=1e-9 {return 0.0;}
-    return lum*rgi_hemi_weight(c);
+    return lum*c;
 }
 
+// Pure cosine-weighted hemisphere sampling: p(d) = cos_theta / PI.
+// Concentrates rays toward the normal (10x fewer wasted horizon-scraping rays at night)
+// and cancels cos_theta identically in L * W * cos_theta = PI * L (zero angle variance).
 fn rgi_sample_hemisphere(n_v:vec3<f32>,u:vec3<f32>)->vec3<f32> {
-    var cos_t:f32;
-    if u.z<0.5 {
-        cos_t=max(u.x,1e-4);
-    } else {
-        cos_t=sqrt(max(u.x,1e-6));
-    }
+    let cos_t=sqrt(max(u.x,1e-4));
     let sin_t=sqrt(max(1.0-cos_t*cos_t,0.0));
     let phi=RGI_TAU*u.y;
     return fg_basis(n_v)*vec3<f32>(sin_t*cos(phi),sin_t*sin(phi),cos_t);
@@ -206,14 +205,14 @@ fn rgi_shift_target(
     let p_dst=rgi_target_pdf(s.radiance,dir_dst,dst_normal);
     if p_dst<=0.0 {return 0.0;}
     let phi_dst=dot(-dir_dst,s.normal);
-    if phi_dst<=0.02 {return 0.0;}
+    if phi_dst<=0.06 {return 0.0;}
 
     let v_src=s.pos-src_world;
     let d2_src=dot(v_src,v_src);
     if d2_src<=1e-6 {return 0.0;}
     let dir_src=v_src*inverseSqrt(d2_src);
     let phi_src=dot(-dir_src,s.normal);
-    if phi_src<=0.02 {return 0.0;}
+    if phi_src<=0.06 {return 0.0;}
 
     let jac=(phi_dst*d2_src)/(phi_src*d2_dst);
     if !(jac>0.0) || jac>RGI_JACOBIAN_MAX {return 0.0;}
@@ -397,111 +396,49 @@ fn rgi_request_missing_cell() {
         }
     }
     if in_bounds && s.placement==0u {
+        let zero=array<vec3<f32>,4>(vec3<f32>(0.0),vec3<f32>(0.0),vec3<f32>(0.0),vec3<f32>(0.0));
         rgi_store_slot(wbank,h_idx,half_px,RgiGeom(vec3<f32>(0.0),vec3<f32>(0.0,1.0,0.0),0u,false,0u,false),RgiReservoir());
+        rgi_store_sh(2u,h_idx,half_px,zero,zero,vec3<f32>(0.0,1.0,0.0),0.0,0u,0u,0.0);
     }
     if in_bounds && s.placement!=0u {
         // Use the exact oct16-quantized normal as the local tangent frame so flat planes
-        // match bit-for-bit across temporal and spatial neighbors (zero horizon MIS spikes).
+        // match bit-for-bit across temporal and spatial neighbors.
         let g_norm=rgi_oct16_decode(rgi_oct16_encode(s.normal));
         let ph=rgi_ph8(s.placement);
         let geom=RgiGeom(s.world,g_norm,ph,true,chosen_sub,s.moved);
-        let rnd=fg_rand4(id.xy,frame);
 
-        // Reproject previous-frame independent temporal reservoir first so freshly disoccluded
-        // half-res pixels (whip-pans, camera cuts, frame 0) stratify 4 rays inside ONE loop
-        // (zero steady-state overhead, zero software-BVH register duplication).
-        var found_idx=0xffffffffu;
-        var best_g=RgiGeom();
-        var prev=RgiReservoir();
-        if fg_state[3]!=0u && !fg_global_relight() {
-            let rp=fg_reproject_pixel(s.prev_world,size);
-            if rp.z>0.0 {
-                let prev_eye=fg_previous_eye();
-                let prev_pa=fg_previous_pixel_angle();
-                let prev_wpp=prev_pa*max(length(s.prev_world-prev_eye),0.05);
-                let plane_tol=max(3.5*prev_wpp,4.0*s.epsilon);
-                if fg_camera_still() && !s.moved {
-                    let g0=rgi_load_geom(rbank,h_idx,half_px);
-                    if g0.valid && dot(g_norm,g0.normal)>=0.92 && g0.ph==ph {
-                        let dp=g0.world-s.prev_world;
-                        let perr=max(abs(dot(g_norm,dp)),abs(dot(g0.normal,dp)));
-                        if perr<=plane_tol {
-                            found_idx=h_idx;
-                            best_g=g0;
-                        }
-                    }
-                }
-                if found_idx==0xffffffffu {
-                    let base_h=vec2<i32>(floor(rp.xy*0.5));
-                    let fx=select(-1,1,fract(rp.x*0.5)>=0.5);
-                    let fy=select(-1,1,fract(rp.y*0.5)>=0.5);
-                    let offs=array<vec2<i32>,4>(vec2<i32>(0,0),vec2<i32>(fx,0),vec2<i32>(0,fy),vec2<i32>(fx,fy));
-                    var best_score=-1.0;
-                    for(var k=0u;k<4u;k+=1u) {
-                        let q=base_h+offs[k];
-                        if any(q<vec2<i32>(0)) || any(q>=vec2<i32>(h_size)) {continue;}
-                        let q_idx=u32(q.y)*h_size.x+u32(q.x);
-                        let gq=rgi_load_geom(rbank,q_idx,half_px);
-                        if !gq.valid {continue;}
-                        let nd=dot(g_norm,gq.normal);
-                        if nd<0.90 {continue;}
-                        let dp=gq.world-s.prev_world;
-                        let perr=max(abs(dot(g_norm,dp)),abs(dot(gq.normal,dp)));
-                        if perr>plane_tol {continue;}
-                        if length(dp)>max(12.0*prev_wpp,0.15) {continue;}
-                        let score=select(0.0,1.0,gq.ph==ph)+nd-perr/max(plane_tol,1e-5);
-                        if score>best_score {
-                            best_score=score;
-                            found_idx=q_idx;
-                            best_g=gq;
-                        }
-                    }
-                }
-                if found_idx!=0xffffffffu {
-                    prev=rgi_load_res(rbank,found_idx,half_px);
-                }
-            }
-        }
+        // UE5 Lumen / NRD ReBLUR Final Gather: uncorrelated 2D Cranley-Patterson R2 QMC
+        // cosine-weighted hemisphere rays reading the world radiance cache. Zero 1D correlation
+        // stripes, exact O(1/N) temporal QMC convergence, zero reservoir autocorrelation!
+        let cp=fg_rand4(id.xy,0u).xy;
+        let f_mod=f32(frame&1023u);
+        let u_bn=fract(cp+f_mod*vec2<f32>(0.7548776662466927,0.5698402909980532));
 
-        // Full-screen frame-0/cut uses 2 warp-coherent stratified rays; steady frames always trace
-        // 1 ray/half-px with zero warp divergence on silhouette disocclusions.
+        // Frame 0 / cut traces 2 antithetic blue-noise rays; steady frames trace 1 ray/half-px.
         let n_rays=select(1u,2u,fg_state[3]==0u);
         let origin=fma(s.normal,vec3<f32>(s.epsilon),s.world);
-        let strat=array<vec3<f32>,4>(
-            vec3<f32>(0.0,0.0,0.0),
-            vec3<f32>(0.5,0.5,0.5),
-            vec3<f32>(0.25,0.75,0.25),
-            vec3<f32>(0.75,0.25,0.75),
-        );
-        var cur=RgiReservoir();
-        var cur_wsum=0.0;
+        var sky_sh=array<vec3<f32>,4>(vec3<f32>(0.0),vec3<f32>(0.0),vec3<f32>(0.0),vec3<f32>(0.0));
+        var bounce_sh=array<vec3<f32>,4>(vec3<f32>(0.0),vec3<f32>(0.0),vec3<f32>(0.0),vec3<f32>(0.0));
         var cur_m=0u;
-        var u_ris=rnd.w;
         atomicAdd(&rgi_wg_rays,n_rays);
         for(var k=0u;k<n_rays;k+=1u) {
-            let uk=fract(rnd.xyz+strat[k]);
-            let d=rgi_sample_hemisphere(g_norm,uk);
+            let uk=fract(u_bn+vec2<f32>(f32(k)*0.5));
+            let d=rgi_sample_hemisphere(g_norm,vec3<f32>(uk,0.0));
+            let cos_t=max(dot(d,g_norm),1e-4);
+            let sh_gain=RGI_PI/rgi_hemi_weight(cos_t);
             let traced=rl_cast(origin,d,s.epsilon);
-            var cand=RgiReservoir();
             if traced.record.x==0u {
+                cur_m+=1u;
                 let sky_exp=rl_finite(rl_sky(d,0.0));
-                cand.pos=d;
-                cand.normal=-d;
-                cand.radiance=sky_exp;
-                cand.hit_dist=65504.0;
-                cand.is_sky=true;
-                cand.m=1u;
-                let phat=rgi_target_pdf(sky_exp,d,g_norm);
-                cand.p_hat=phat;
-                cand.has_sample=phat>0.0;
-                cand.w_out=select(0.0,RGI_PI/rgi_hemi_weight(dot(d,g_norm)),cand.has_sample);
+                if any(sky_exp>vec3<f32>(0.0)) {
+                    let val=rl_finite(sky_exp*sh_gain);
+                    gi_sh_basis(d);
+                    for(var j=0u;j<4u;j+=1u) { sky_sh[j]+=val*gi_y[j]; }
+                }
             } else {
-                let hit_pos=fma(d,vec3<f32>(traced.t),origin);
                 let cell=rl_cache_cell(traced.record,origin,d,traced.t,RGI_CONE*traced.t);
                 fg_touch(rl_cache_slots.x);
                 fg_touch(rl_cache_slots.y);
-                let hit_gn=unit_normal(rl_cache_geometric);
-                let hit_n=select(-hit_gn,hit_gn,dot(hit_gn,-d)>=0.0);
                 let hit_dec=primary_decode(traced.record);
                 let emission=gi_triangle_emission(hit_dec.batch,hit_dec.placement,traced.record.y);
                 let has_em=any(emission>vec3<f32>(0.0));
@@ -511,6 +448,7 @@ fn rgi_request_missing_cell() {
                 }
                 let unanswered=bounce_on && cell.w==0.0 && (!has_em || fg_direct_emitters());
                 if !unanswered {
+                    cur_m+=1u;
                     var rad_unexp=vec3<f32>(0.0);
                     if has_em {
                         let refl=select(vec3<f32>(0.0),max(cell.rgb-emission,vec3<f32>(0.0)),cell.w>0.0);
@@ -519,135 +457,27 @@ fn rgi_request_missing_cell() {
                         rad_unexp=cell.rgb;
                     }
                     let rad_exp=rl_finite(rad_unexp*lighting.exposure);
-                    cand.pos=hit_pos;
-                    cand.normal=hit_n;
-                    cand.radiance=rad_exp;
-                    cand.hit_dist=traced.t;
-                    cand.is_sky=false;
-                    cand.m=1u;
-                    let phat=rgi_target_pdf(rad_exp,d,g_norm);
-                    cand.p_hat=phat;
-                    cand.has_sample=phat>0.0;
-                    cand.w_out=select(0.0,RGI_PI/rgi_hemi_weight(dot(d,g_norm)),cand.has_sample);
-                }
-            }
-            if cand.m>0u {
-                cur_m+=1u;
-                if cand.has_sample && cand.p_hat>0.0 && cand.w_out>0.0 {
-                    let wk=cand.p_hat*cand.w_out;
-                    cur_wsum+=wk;
-                    let pk=wk/max(cur_wsum,1e-30);
-                    if u_ris<pk {
-                        cur=cand;
-                        u_ris=u_ris/max(pk,1e-7);
-                    } else {
-                        u_ris=(u_ris-pk)/max(1.0-pk,1e-7);
+                    if any(rad_exp>vec3<f32>(0.0)) {
+                        let val=rl_finite(rad_exp*sh_gain);
+                        gi_sh_basis(d);
+                        for(var j=0u;j<4u;j+=1u) { bounce_sh[j]+=val*gi_y[j]; }
                     }
                 }
             }
         }
-        cur.m=cur_m;
-        if cur_m>0u && cur.has_sample && cur.p_hat>0.0 && cur_wsum>0.0 {
-            cur.w_out=cur_wsum/(f32(cur_m)*cur.p_hat);
-        } else {
-            cur.w_out=0.0;
-            cur.has_sample=false;
-        }
-
-        // Independent temporal reservoir merge from rbank (NEVER spatially blurred).
-        var out=cur;
-        var picked_prev=false;
-        if found_idx!=0xffffffffu && prev.m>0u {
-            let er=rgi_exp_ratio();
-            prev.radiance=rl_finite(prev.radiance*er);
-            prev.p_hat*=er;
-            if !prev.is_sky && prev.has_sample && (fg_recently_changed() || fg_emitter_moved()) {
-                let refreshed=rgi_refresh_hit_radiance(prev.pos,prev.normal,prev.hit_dist);
-                if refreshed.w>0.5 {
-                    prev.radiance=refreshed.rgb;
-                    let d_old=unit_normal(prev.pos-best_g.world);
-                    prev.p_hat=rgi_target_pdf(prev.radiance,d_old,best_g.normal);
-                    if prev.p_hat<=0.0 {prev.has_sample=false;prev.w_out=0.0;}
-                }
-            }
-            let curved=dot(g_norm,best_g.normal)<0.99;
-            var m_cap=select(select(RGI_TEMPORAL_M_MAX,6u,fg_recently_changed()),4u,fg_emitter_moved() || s.moved);
-            if curved { m_cap=min(m_cap,6u); }
-            prev.m=min(prev.m,m_cap);
-
-            if cur.m==0u {
-                let p_prev_to_cur=rgi_shift_target(s.world,g_norm,best_g.world,prev);
-                if p_prev_to_cur>0.0 {
-                    out=prev;
-                    let d_new=select(unit_normal(prev.pos-s.world),prev.pos,prev.is_sky);
-                    let p_new=rgi_target_pdf(prev.radiance,d_new,g_norm);
-                    out.w_out=select(0.0,(p_prev_to_cur*prev.w_out)/max(p_new,1e-30),p_new>0.0);
-                    out.p_hat=p_new;
-                    out.has_sample=p_new>0.0 && out.w_out>0.0;
-                    picked_prev=true;
-                }
-            } else {
-                let m_cur=f32(cur.m);
-                let m_prev=f32(prev.m);
-                let p_prev_to_cur=rgi_shift_target(s.world,g_norm,best_g.world,prev);
-                let p_cur_to_prev=rgi_shift_target(best_g.world,best_g.normal,s.world,cur);
-                var mis_prev=0.0;
-                var w_prev=0.0;
-                if prev.has_sample && p_prev_to_cur>0.0 && prev.p_hat>0.0 {
-                    let denom=m_prev*prev.p_hat+m_cur*p_prev_to_cur;
-                    mis_prev=select(0.0,(m_prev*prev.p_hat)/denom,denom>1e-30);
-                    w_prev=mis_prev*p_prev_to_cur*prev.w_out;
-                }
-                var mis_cur=1.0;
-                if cur.has_sample && cur.p_hat>0.0 {
-                    let denom=m_cur*cur.p_hat+m_prev*p_cur_to_prev;
-                    mis_cur=select(1.0,(m_cur*cur.p_hat)/denom,denom>1e-30);
-                }
-                let w_cur=select(0.0,mis_cur*cur.p_hat*cur.w_out,cur.has_sample);
-                let w_sum=w_cur+w_prev;
-                let pick_prev=w_prev>0.0 && (w_cur<=0.0 || rnd.w*w_sum<w_prev);
-                if pick_prev {
-                    out=prev;
-                    let d_new=select(unit_normal(prev.pos-s.world),prev.pos,prev.is_sky);
-                    out.p_hat=rgi_target_pdf(prev.radiance,d_new,g_norm);
-                    out.hit_dist=select(length(prev.pos-s.world),65504.0,prev.is_sky);
-                    picked_prev=true;
-                } else {
-                    out=cur;
-                }
-                out.m=min(cur.m+prev.m,m_cap+1u);
-                out.w_out=select(0.0,w_sum/max(out.p_hat,1e-30),out.has_sample && out.p_hat>0.0 && w_sum>0.0);
-                out.has_sample=out.has_sample && out.w_out>0.0;
+        if cur_m>1u {
+            let inv_m=1.0/f32(cur_m);
+            for(var j=0u;j<4u;j+=1u) {
+                sky_sh[j]*=inv_m;
+                bounce_sh[j]*=inv_m;
             }
         }
-
-        // Spatially-interleaved temporal visibility validation catches moving blockers sliding
-        // over static surfaces with zero ghosting AND zero block-aligned stripes on curved meshes.
-        let check_vis=fg_emitter_moved() || s.moved
-            || (fg_recently_changed() && (((id.x^id.y^frame)&1u)==0u))
-            || (((h_idx+frame)&3u)==0u);
-        if picked_prev && out.has_sample && check_vis {
-            var occluded=false;
-            if out.is_sky {
-                atomicAdd(&rgi_wg_rays,1u);
-                occluded=rl_blocked(origin,out.pos,s.epsilon,1e30);
-            } else {
-                let delta=out.pos-origin;
-                let dist=length(delta);
-                let tmax=dist-max(2e-3,2e-3*dist);
-                if tmax>s.epsilon {
-                    atomicAdd(&rgi_wg_rays,1u);
-                    occluded=rl_blocked(origin,delta/dist,s.epsilon,tmax);
-                }
-            }
-            if occluded {
-                out.w_out=0.0;
-                out.has_sample=false;
-                out.m=1u;
-            }
-        }
-
-        rgi_store_slot(wbank,h_idx,half_px,geom,out);
+        rgi_store_slot(wbank,h_idx,half_px,geom,RgiReservoir());
+        let px=min(id.xy*2u+vec2<u32>(chosen_sub&1u,chosen_sub>>1u),size-vec2<u32>(1u));
+        let dist=length(s.world-primary_ray(px,size).near);
+        let dh=fg_hash(h_idx^(frame*0x9e3779b1u));
+        let d=((f32(dh&255u)+f32((dh>>8u)&255u))*(1.0/510.0)-0.5)*(1.0/127.0);
+        rgi_store_sh(2u,h_idx,half_px,sky_sh,bounce_sh,g_norm,dist,ph&15u,select(0u,1u,cur_m>0u),d);
     }
     workgroupBarrier();
     if lane==0u {
@@ -686,220 +516,83 @@ fn rgi_request_missing_cell() {
             let zero=array<vec3<f32>,4>(vec3<f32>(0.0),vec3<f32>(0.0),vec3<f32>(0.0),vec3<f32>(0.0));
             rgi_store_sh(wbank,h_idx,half_px,zero,zero,vec3<f32>(0.0,1.0,0.0),0.0,0u,0u,0.0);
         } else {
-            let r_c=rgi_load_res(wbank,h_idx,half_px);
-            let rnd=fg_rand4(id.xy+vec2<u32>(37u,71u),frame);
-
+            let own_sh=rgi_load_sh(2u,h_idx,half_px);
             let px=min(id.xy*2u+vec2<u32>(g_c.subpx&1u,g_c.subpx>>1u),size-vec2<u32>(1u));
             let ray=primary_ray(px,size);
             let dist=length(g_c.world-ray.near);
             let pixel_angle=length(ray.dx_far-ray.dx_near)/max(length(ray.far-ray.near),1e-30);
             let wpp=pixel_angle*max(dist,0.05);
             let plane_tol=max(3.0*wpp,0.02);
-            let eps=max(1e-3,2.0*wpp);
 
-            let radius=select(6.0,11.0,r_c.m<5u);
-            let a0=rnd.x*RGI_TAU;
-            let k_n=6u;
-            let k_f=6.0;
+            // 0-ray 3x3 coplanar neighborhood gather on raw current-frame SH (rgi_sh_buf[2]):
+            // computes trimmed neighbor mean/sigma (dropping the single brightest neighbor) so
+            // rare distant-wall/bulb hits on dark night floors are suppressed BEFORE temporal EMA,
+            // while dense color bleeding (red wall) and uniform sky (gi_furnace) pass untouched.
+            var sky_sh=own_sh.sky;
+            var bounce_sh=own_sh.bounce;
+            let has_any=own_sh.valid;
 
-            var w_sum=0.0;
-            var chosen=r_c;
-            var chosen_from_neighbor=false;
-            var canonical_mis=0.0;
-            var valid_neighbors=0u;
-            let m_c=f32(r_c.m);
-            var u_sel=rnd.y;
-
-            // Gather irradiance moments in the same 6-neighbor loop (zero extra memory reads).
-            var m1_sky=0.0;var m2_sky=0.0;
-            var m1_bnc=0.0;var m2_bnc=0.0;
-            var m_cnt=0.0;
-            var sc_own=0.0;
-            var bc_own=0.0;
-            if r_c.m>0u {
-                var sc=0.0;var bc=0.0;
-                if r_c.has_sample && r_c.w_out>0.0 {
-                    let dc=select(unit_normal(r_c.pos-g_c.world),r_c.pos,r_c.is_sky);
-                    let cc=dot(dc,g_c.normal);
-                    if cc>0.0 {
-                        let ec=fg_luminance(rl_finite(r_c.radiance*r_c.w_out))*rgi_hemi_weight(cc);
-                        if r_c.is_sky {sc=ec;} else {bc=ec;}
-                    }
-                }
-                sc_own=sc;
-                bc_own=bc;
-                m1_sky+=sc;m2_sky+=sc*sc;
-                m1_bnc+=bc;m2_bnc+=bc*bc;
-                m_cnt+=1.0;
-            }
-
-            for(var i=0u;i<k_n;i+=1u) {
-                let a=a0+f32(i)*(RGI_TAU/k_f);
-                let rad=radius*sqrt((f32(i)+rnd.z)/k_f);
-                let off=vec2<i32>(round(vec2<f32>(cos(a),sin(a))*rad));
-                let q=vec2<i32>(id.xy)+off;
-                if any(q<vec2<i32>(0)) || any(q>=vec2<i32>(h_size)) || all(off==vec2<i32>(0)) {
-                    canonical_mis+=1.0/k_f;
-                    continue;
-                }
-                let q_idx=u32(q.y)*h_size.x+u32(q.x);
-                let g_q=rgi_load_geom(wbank,q_idx,half_px);
-                if !g_q.valid || dot(g_c.normal,g_q.normal)<0.90 {
-                    canonical_mis+=1.0/k_f;
-                    continue;
-                }
-                let dp=g_q.world-g_c.world;
-                let perr=max(abs(dot(g_c.normal,dp)),abs(dot(g_q.normal,dp)));
-                if perr>plane_tol {
-                    canonical_mis+=1.0/k_f;
-                    continue;
-                }
-                let r_q=rgi_load_res(wbank,q_idx,half_px);
-                if r_q.m==0u {
-                    canonical_mis+=1.0/k_f;
-                    continue;
-                }
-                valid_neighbors+=1u;
-                var sq=0.0;var bq=0.0;
-                if r_q.has_sample && r_q.w_out>0.0 {
-                    let dq=select(unit_normal(r_q.pos-g_q.world),r_q.pos,r_q.is_sky);
-                    let cq=dot(dq,g_q.normal);
-                    if cq>0.0 {
-                        let eq=fg_luminance(rl_finite(r_q.radiance*r_q.w_out))*rgi_hemi_weight(cq);
-                        if r_q.is_sky {sq=eq;} else {bq=eq;}
-                    }
-                }
-                m1_sky+=sq;m2_sky+=sq*sq;
-                m1_bnc+=bq;m2_bnc+=bq*bq;
-                m_cnt+=1.0;
-
-                let m_q=f32(r_q.m);
-                let p_q_to_c=rgi_shift_target(g_c.world,g_c.normal,g_q.world,r_q);
-                let p_c_to_q=select(0.0,rgi_shift_target(g_q.world,g_q.normal,g_c.world,r_c),r_c.m>0u && r_c.has_sample);
-
-                // Exact Wyman 2021 Pairwise MIS neighbor weight.
-                if r_q.has_sample && p_q_to_c>0.0 && r_q.p_hat>0.0 {
-                    let denom_q=m_c*p_q_to_c+k_f*m_q*r_q.p_hat;
-                    let mis_q=select(0.0,(m_q*r_q.p_hat)/denom_q,denom_q>1e-30);
-                    let w_q=mis_q*p_q_to_c*r_q.w_out;
-                    if w_q>0.0 {
-                        w_sum+=w_q;
-                        let p_pick=w_q/max(w_sum,1e-30);
-                        if u_sel<p_pick {
-                            chosen=r_q;
-                            chosen_from_neighbor=true;
-                            u_sel=u_sel/max(p_pick,1e-7);
-                        } else {
-                            u_sel=(u_sel-p_pick)/max(1.0-p_pick,1e-7);
-                        }
-                    }
-                }
-                // Exact Wyman 2021 Pairwise MIS canonical share.
-                if r_c.m>0u && r_c.has_sample && r_c.p_hat>0.0 {
-                    let denom_c=m_c*r_c.p_hat+k_f*m_q*p_c_to_q;
-                    canonical_mis+=select(1.0/k_f,(m_c*r_c.p_hat)/(k_f*denom_c),denom_c>1e-30);
-                } else {
-                    canonical_mis+=1.0/k_f;
+            var nbr_sky_sum=0.0; var nbr_sky_sq=0.0; var top_sky=0.0;
+            var nbr_bnc_sum=0.0; var nbr_bnc_sq=0.0; var top_bnc=0.0;
+            var nbr_cnt=0.0;
+            for(var dy=-1;dy<=1;dy+=1) {
+                for(var dx=-1;dx<=1;dx+=1) {
+                    if dx==0 && dy==0 { continue; }
+                    let q=vec2<i32>(id.xy)+vec2<i32>(dx,dy);
+                    if any(q<vec2<i32>(0)) || any(q>=vec2<i32>(h_size)) { continue; }
+                    let q_idx=u32(q.y)*h_size.x+u32(q.x);
+                    let g_q=rgi_load_geom(wbank,q_idx,half_px);
+                    if !g_q.valid || dot(g_c.normal,g_q.normal)<0.90 { continue; }
+                    let dp=g_q.world-g_c.world;
+                    if max(abs(dot(g_c.normal,dp)),abs(dot(g_q.normal,dp)))>plane_tol { continue; }
+                    let q_sh=rgi_load_sh(2u,q_idx,half_px);
+                    if !q_sh.valid { continue; }
+                    let sq=rgi_sh_irrad_luma(q_sh.sky,g_c.normal);
+                    let bq=rgi_sh_irrad_luma(q_sh.bounce,g_c.normal);
+                    nbr_sky_sum+=sq; nbr_sky_sq+=sq*sq; top_sky=max(top_sky,sq);
+                    nbr_bnc_sum+=bq; nbr_bnc_sq+=bq*bq; top_bnc=max(top_bnc,bq);
+                    nbr_cnt+=1.0;
                 }
             }
-
-            if r_c.m>0u && r_c.has_sample && r_c.p_hat>0.0 && r_c.w_out>0.0 {
-                let w_c=canonical_mis*r_c.p_hat*r_c.w_out;
-                if w_c>0.0 {
-                    w_sum+=w_c;
-                    let p_pick=w_c/max(w_sum,1e-30);
-                    if u_sel<p_pick {
-                        chosen=r_c;
-                        chosen_from_neighbor=false;
-                    }
-                }
-            }
-            if r_c.m==0u && valid_neighbors>0u {
-                w_sum*=k_f/f32(valid_neighbors);
-            }
-
-            var out=chosen;
-            if chosen_from_neighbor && out.has_sample {
-                let d_new=select(unit_normal(out.pos-g_c.world),out.pos,out.is_sky);
-                out.p_hat=rgi_target_pdf(out.radiance,d_new,g_c.normal);
-                out.hit_dist=select(length(out.pos-g_c.world),65504.0,out.is_sky);
-            }
-            out.w_out=select(0.0,w_sum/max(out.p_hat,1e-30),out.has_sample && out.p_hat>0.0 && w_sum>0.0);
-            out.has_sample=out.has_sample && out.w_out>0.0;
-
-            // At most 1 visibility validation ray, ONLY when a spatial neighbor won (zero leaks).
-            if chosen_from_neighbor && out.has_sample {
-                let origin=fma(g_c.normal,vec3<f32>(eps),g_c.world);
-                var occluded=false;
-                if out.is_sky {
-                    atomicAdd(&rgi_wg_rays,1u);
-                    occluded=rl_blocked(origin,out.pos,eps,1e30);
-                } else {
-                    let delta=out.pos-origin;
-                    let d_len=length(delta);
-                    let tmax=d_len-max(2e-3,2e-3*d_len);
-                    if tmax>eps {
-                        atomicAdd(&rgi_wg_rays,1u);
-                        occluded=rl_blocked(origin,delta/d_len,eps,tmax);
-                    }
-                }
-                if occluded {
-                    out.w_out=0.0;
-                    out.has_sample=false;
-                }
-            }
-
-            var sky_sh=array<vec3<f32>,4>(vec3<f32>(0.0),vec3<f32>(0.0),vec3<f32>(0.0),vec3<f32>(0.0));
-            var bounce_sh=array<vec3<f32>,4>(vec3<f32>(0.0),vec3<f32>(0.0),vec3<f32>(0.0),vec3<f32>(0.0));
-            let has_any=r_c.m>0u || valid_neighbors>0u;
-
-            if out.has_sample && out.w_out>0.0 {
-                let d_out=select(unit_normal(out.pos-g_c.world),out.pos,out.is_sky);
-                if dot(d_out,g_c.normal)>0.0 {
-                    let val=rl_finite(out.radiance*out.w_out);
-                    gi_sh_basis(d_out);
-                    if out.is_sky {
-                        for(var k=0u;k<4u;k+=1u) {sky_sh[k]=val*gi_y[k];}
-                    } else {
-                        for(var k=0u;k<4u;k+=1u) {bounce_sh[k]=val*gi_y[k];}
-                    }
-                }
-            }
-
-            let nbr_sky=select(m1_sky,max(m1_sky-sc_own,0.0)/(m_cnt-1.0),m_cnt>1.5);
-            let nbr_bnc=select(m1_bnc,max(m1_bnc-bc_own,0.0)/(m_cnt-1.0),m_cnt>1.5);
-            let inv_mc=1.0/max(m_cnt,1.0);
-            m1_sky*=inv_mc;m2_sky*=inv_mc;
-            m1_bnc*=inv_mc;m2_bnc*=inv_mc;
-            let sig_sky_all=sqrt(max(m2_sky-m1_sky*m1_sky,0.0));
-            let sig_bnc_all=sqrt(max(m2_bnc-m1_bnc*m1_bnc,0.0));
 
             let has_movers_g=fg_recently_changed();
-            let relight_g=fg_emitter_moved() || fg_global_relight() || g_c.moved;
-            // Pre-temporal single-sample firefly suppressor (runs on BOTH disoccluded moving pixels
-            // and reprojected pixels): caps isolated 1-SPP sky or bounce spikes against the 6-neighbor
-            // mean so shadowed interiors never flash white spots during camera motion. Exact on smooth
-            // / uniform lighting (gi_furnace) and bypassed on relights.
-            if !relight_g && m_cnt>=3.0 {
-                let mult=select(6.0,8.0,has_movers_g);
-                let cur_by=rgi_sh_irrad_luma(bounce_sh,g_c.normal);
-                let ff_bnc=max(mult*nbr_bnc,nbr_bnc+4.0*sig_bnc_all)+0.12;
+            let relight_g=g_c.moved;
+            var cur_by=select(0.0,rgi_sh_irrad_luma(bounce_sh,g_c.normal),has_any);
+            var cur_sy=select(0.0,rgi_sh_irrad_luma(sky_sh,g_c.normal),has_any);
+            if has_any && !relight_g && nbr_cnt>=3.0 {
+                let rest_cnt=max(nbr_cnt-1.0,1.0);
+                let mult=select(4.0,6.0,has_movers_g);
+                let rest_bnc=max(nbr_bnc_sum-top_bnc,0.0)/rest_cnt;
+                let rest_bnc_sig=sqrt(max(max(nbr_bnc_sq-top_bnc*top_bnc,0.0)/rest_cnt-rest_bnc*rest_bnc,0.0));
+                let ff_bnc=max(mult*rest_bnc,rest_bnc+3.0*rest_bnc_sig)+0.008;
                 if cur_by>ff_bnc {
                     let fs=ff_bnc/cur_by;
                     for(var j=0u;j<4u;j+=1u) {bounce_sh[j]*=fs;}
+                    cur_by=ff_bnc;
                 }
-                let cur_sy=rgi_sh_irrad_luma(sky_sh,g_c.normal);
-                let ff_sky=max(mult*nbr_sky,nbr_sky+4.0*sig_sky_all)+0.12;
+                let rest_sky=max(nbr_sky_sum-top_sky,0.0)/rest_cnt;
+                let rest_sky_sig=sqrt(max(max(nbr_sky_sq-top_sky*top_sky,0.0)/rest_cnt-rest_sky*rest_sky,0.0));
+                let ff_sky=max(mult*rest_sky,rest_sky+3.0*rest_sky_sig)+0.008;
                 if cur_sy>ff_sky {
                     let fs=ff_sky/cur_sy;
                     for(var j=0u;j<4u;j+=1u) {sky_sh[j]*=fs;}
+                    cur_sy=ff_sky;
                 }
             }
+            let m_cnt=nbr_cnt+select(0.0,1.0,has_any);
+            let inv_mc=1.0/max(m_cnt,1.0);
+            let m1_sky=(nbr_sky_sum+cur_sy)*inv_mc;
+            let m2_sky=(nbr_sky_sq+cur_sy*cur_sy)*inv_mc;
+            let m1_bnc=(nbr_bnc_sum+cur_by)*inv_mc;
+            let m2_bnc=(nbr_bnc_sq+cur_by*cur_by)*inv_mc;
 
             // Non-feedback temporal L1 SH accumulation from rgi_sh_buf[rbank] -> rgi_sh_buf[wbank].
+            // Hard resets (frame 0, camera cut, resize) clear fg_state[3] == 0; flickering lights
+            // (fg_global_relight) MUST NOT discard history globally — per-pixel `local_jump` snaps
+            // affected regions in 1-2 frames while unaffected areas keep 32-frame QMC convergence!
             let ph4=g_c.ph&15u;
             var next_n=select(0u,1u,has_any);
-            if fg_state[3]!=0u && !fg_global_relight() {
+            if fg_state[3]!=0u {
                 var prev_world=g_c.world;
                 if g_c.moved {
                     let s_mv=fg_surface_at(px,size,false);
@@ -971,23 +664,23 @@ fn rgi_request_missing_cell() {
                     } else {
                         let moving=!fg_camera_still() || g_c.moved;
                         let has_movers=fg_recently_changed();
-                        let relight=fg_emitter_moved() || fg_global_relight() || g_c.moved;
+                        let relight=fg_emitter_moved() || g_c.moved;
                         let sig_sky=sqrt(max(m2_sky-m1_sky*m1_sky,0.0));
                         let sig_bnc=sqrt(max(m2_bnc-m1_bnc*m1_bnc,0.0));
                         let hs_y=rgi_sh_irrad_luma(h_sky,g_c.normal);
                         let hb_y=rgi_sh_irrad_luma(h_bnc,g_c.normal);
                         // Detect a genuine local lighting jump (e.g. moving wall/ball shadowing
-                        // THIS pixel) so movers trigger instant local anti-ghosting without
-                        // thrashing unrelated static background geometry across the scene.
-                        let local_jump=has_movers && (
-                            abs(hb_y-m1_bnc)>2.2*sig_bnc+0.08 || abs(hs_y-m1_sky)>2.2*sig_sky+0.08
+                        // THIS pixel or a light stepping off/on) so dynamic regions snap in 1-2
+                        // frames while distant static geometry keeps full 32-frame convergence.
+                        let local_jump=(has_movers || fg_global_relight()) && (
+                            abs(hb_y-m1_bnc)>2.2*sig_bnc+0.06 || abs(hs_y-m1_sky)>2.2*sig_sky+0.06
                         );
                         let fast_adapt=relight || local_jump;
-                        let k_var=select(select(select(3.5,2.2,has_movers),1.8,moving),1.0,fast_adapt);
+                        let k_var=select(select(select(3.5,2.5,has_movers),2.5,moving),1.2,fast_adapt);
                         let s_lo=max(m1_sky-k_var*sig_sky,0.0);
-                        let s_hi=m1_sky+k_var*sig_sky+0.02;
+                        let s_hi=m1_sky+k_var*sig_sky+0.015;
                         let b_lo=max(m1_bnc-k_var*sig_bnc,0.0);
-                        let b_hi=m1_bnc+k_var*sig_bnc+0.02;
+                        let b_hi=m1_bnc+k_var*sig_bnc+0.015;
                         if hs_y>1e-7 && (moving || fast_adapt || hs_y>s_hi || hs_y<s_lo) {
                             let scale=clamp(hs_y,s_lo,s_hi)/hs_y;
                             for(var j=0u;j<4u;j+=1u) {h_sky[j]*=scale;}
@@ -996,7 +689,7 @@ fn rgi_request_missing_cell() {
                             let scale=clamp(hb_y,b_lo,b_hi)/hb_y;
                             for(var j=0u;j<4u;j+=1u) {h_bnc[j]*=scale;}
                         }
-                        let base_min_a=select(select(0.035,0.06,has_movers),0.09,moving);
+                        let base_min_a=select(select(0.03,0.05,has_movers),0.06,moving);
                         let min_a=select(base_min_a,0.35,fast_adapt);
                         let eff_n=select(old_n,min(old_n,2.0),local_jump);
                         let alpha=select(max(1.0/(eff_n+1.0),min_a),min_a,eff_n>=14.5);
@@ -1061,15 +754,19 @@ fn rgi_filter_pass(id:vec2<u32>,step:i32,src_bank:u32,dst_bank:u32) {
     var sky_sum=array<vec3<f32>,4>(h_c.sky[0],h_c.sky[1],h_c.sky[2],h_c.sky[3]);
     var bnc_sum=array<vec3<f32>,4>(h_c.bounce[0],h_c.bounce[1],h_c.bounce[2],h_c.bounce[3]);
     var w_sum=1.0;
-    let kw=array<f32,3>(0.25,0.5,0.25);
+    // 5x5 B-spline Gaussian à-trous (1, 4, 6, 4, 1)/16 across step=1,2,4 gives a silky ±14
+    // half-res (±28 full-res) coplanar diffuse GI footprint with strict midpoint plane locks.
+    let kw=array<f32,5>(0.0625,0.25,0.375,0.25,0.0625);
 
-    for(var dy=-1;dy<=1;dy+=1) {
-        for(var dx=-1;dx<=1;dx+=1) {
+    for(var dy=-2;dy<=2;dy+=1) {
+        for(var dx=-2;dx<=2;dx+=1) {
             if dx==0 && dy==0 {continue;}
-            let q=vec2<i32>(id)+vec2<i32>(dx*eff_step,dy*eff_step);
+            let ox=dx*eff_step;
+            let oy=dy*eff_step;
+            let q=vec2<i32>(id)+vec2<i32>(ox,oy);
             if any(q<vec2<i32>(0)) || any(q>=vec2<i32>(h_size)) {continue;}
-            if eff_step>1 {
-                let m=vec2<i32>(id)+vec2<i32>(dx*(eff_step/2),dy*(eff_step/2));
+            if eff_step>1 || abs(dx)==2 || abs(dy)==2 {
+                let m=vec2<i32>(id)+vec2<i32>(ox/2,oy/2);
                 let gm=rgi_load_geom(wbank,u32(m.y)*h_size.x+u32(m.x),half_px);
                 if !gm.valid || dot(g_c.normal,gm.normal)<0.90 {continue;}
                 let dm=gm.world-g_c.world;
@@ -1079,7 +776,7 @@ fn rgi_filter_pass(id:vec2<u32>,step:i32,src_bank:u32,dst_bank:u32) {
             let g_q=rgi_load_geom(wbank,q_idx,half_px);
             if !g_q.valid {continue;}
             let nd=dot(g_c.normal,g_q.normal);
-            if nd<0.90 {continue;}
+            if nd<select(0.90,0.95,eff_step>1 || abs(dx)==2 || abs(dy)==2) {continue;}
             let dp=g_q.world-g_c.world;
             let perr=max(abs(dot(g_c.normal,dp)),abs(dot(g_q.normal,dp)));
             if perr>plane_tol {continue;}
@@ -1098,7 +795,7 @@ fn rgi_filter_pass(id:vec2<u32>,step:i32,src_bank:u32,dst_bank:u32) {
                 let lr=max(log2((e_q+0.35)/(max(e_c,0.15)+0.35))-1.8,0.0);
                 lw=exp(-lr*lr*0.6);
             }
-            let k_w=(kw[dx+1]*kw[dy+1])*4.0;
+            let k_w=(kw[dx+2]*kw[dy+2])*(1.0/0.140625);
             let w=k_w*n16*pw*id_w*lw;
             if w<=1e-5 {continue;}
             for(var k=0u;k<4u;k+=1u) {

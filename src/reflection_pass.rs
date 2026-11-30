@@ -307,6 +307,7 @@ pub(super) struct CompositeKit {
     scatter_pipeline: Owned<wgpu::RenderPipeline>,
     filter_layout: Owned<wgpu::BindGroupLayout>,
     atrous1_pipeline: Owned<wgpu::RenderPipeline>,
+    filter_mid_pipeline: Owned<wgpu::RenderPipeline>,
     filter_pipeline: Owned<wgpu::RenderPipeline>,
 }
 
@@ -638,12 +639,14 @@ impl Renderer {
     /// the counters and the list's length cleared before shading, and the composite's 112-byte
     /// Virtual-Depth ReBLUR frame uniform.
     pub(crate) fn write_reflection_pass_frame(&mut self, camera: &Camera) {
+        // Only hard-reset reflection temporal history on an actual cut / resize / frame-0 reset,
+        // never on flickering lights (`self.gi.global_relight()`); `has_movers` already signals
+        // lighting/scene changes to `rl_temporal_fs`'s per-pixel `snap_jump` variance guard!
         let reset = self
             .view
             .reconstruction_state
             .as_ref()
-            .is_some_and(|s| s.plan.reset)
-            || self.gi.global_relight();
+            .is_some_and(|s| s.plan.reset);
         let has_movers = self.gi.recently_changed();
         let emitter_moved = self.gi.emitter_moved();
         let current_exposure = self.lighting.pending.exposure;
@@ -1116,8 +1119,18 @@ impl Renderer {
                 }),
             ],
         );
+        let filter_mid_pipeline = make_pipeline(
+            "reflection composite filter mid",
+            &filter_pl,
+            "rl_filter_mid_fs",
+            &[Some(wgpu::ColorTargetState {
+                format: wgpu::TextureFormat::Rgba16Float,
+                blend: None,
+                write_mask: wgpu::ColorWrites::ALL,
+            })],
+        );
         let filter_pipeline = make_pipeline("reflection composite filter", &filter_pl, "rl_filter_fs", &[additive_hdr]);
-        CompositeKit { scatter_layout, raw_pipeline, scatter_pipeline, filter_layout, atrous1_pipeline, filter_pipeline }
+        CompositeKit { scatter_layout, raw_pipeline, scatter_pipeline, filter_layout, atrous1_pipeline, filter_mid_pipeline, filter_pipeline }
     }
 
     /// The composite after reflection_hits: each listed glossy pixel's strata mean, optionally
@@ -1218,8 +1231,8 @@ impl Renderer {
                 atrous1.set_bind_group(0, &atrous1_group, &[]);
                 atrous1.draw_indirect(&pass.list_args.value, 16);
             }
-            let filter_group = self.groups.get(&self.device, &wgpu::BindGroupDescriptor {
-                label: Some("reflection composite filter"),
+            let filter_mid_group = self.groups.get(&self.device, &wgpu::BindGroupDescriptor {
+                label: Some("reflection composite filter mid"),
                 layout: &kit.filter_layout,
                 entries: &[
                     wgpu::BindGroupEntry { binding: 0, resource: pass.list.value.as_entire_binding() },
@@ -1232,6 +1245,24 @@ impl Renderer {
                     wgpu::BindGroupEntry { binding: 8, resource: wgpu::BindingResource::TextureView(&glossy_meta[rbank].view) },
                 ],
             });
+            {
+                let mut mid = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("reflection composite filter mid"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &glossy_raw.view,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), store: wgpu::StoreOp::Store },
+                    })],
+                    depth_stencil_attachment: None,
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                });
+                mid.set_pipeline(&kit.filter_mid_pipeline);
+                mid.set_bind_group(0, &filter_mid_group, &[]);
+                mid.draw_indirect(&pass.list_args.value, 16);
+            }
             let mut filter = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("reflection composite filter"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -1246,7 +1277,7 @@ impl Renderer {
                 multiview_mask: None,
             });
             filter.set_pipeline(&kit.filter_pipeline);
-            filter.set_bind_group(0, &filter_group, &[]);
+            filter.set_bind_group(0, &atrous1_group, &[]);
             filter.draw_indirect(&pass.list_args.value, 16);
             return;
         }

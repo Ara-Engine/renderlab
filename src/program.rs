@@ -745,7 +745,7 @@ pub(crate) fn with_cache_lookup(source: String) -> String {
     }
     source.replacen(CACHE_HITS_STUB, &CACHE_HITS.replace("RL_CACHE_ROUGH_MIN", "2.0"), 1)
 }
-const CACHE_HITS_DEFAULT: f32 = 0.25;
+const CACHE_HITS_DEFAULT: f32 = 0.30;
 /// `RENDERLAB_RL_CACHE_HITS` when set: its minimum roughness, or none (`off`).
 fn cache_hits_env() -> Option<Option<f32>> {
     static ROUGH: std::sync::OnceLock<Option<Option<f32>>> = std::sync::OnceLock::new();
