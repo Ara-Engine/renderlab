@@ -105,16 +105,26 @@ fn rl_rdi_direct_specular_impl(input:SurfaceInput, n:vec3<f32>, v:vec3<f32>, bas
     }
 
     // Single static rl_rdi_spec_vis call site keeps shading occupancy high on Non-RT.
-    let u_center=vec2<f32>(0.0,0.0);
-    let trace_top1=top1_i!=0xffffffffu && top1_w>0.05*top0_w;
-    if top1_i!=0xffffffffu && !trace_top1 { tail_spec+=top1_spec; }
-    let n_spec=select(0u,select(1u,2u,trace_top1),top0_i!=0xffffffffu);
-    for(var sk=0u;sk<n_spec;sk+=1u) {
-        var ss=top0_s;
-        if sk!=0u { ss=top1_s; }
-        let sc=select(top1_spec,top0_spec,sk==0u);
-        let vs=rl_rdi_spec_vis(input,ss,u_center);
-        spec_out=min(spec_out+sc*vs,vec3<f32>(65504.0));
+    // Crisp mirrors/chrome/wet highlights (rough < 0.22 || metal >= 0.50) trace deterministic
+    // visibility for up to 2 dominant lights; medium-gloss dielectrics (0.22 <= rough < 0.40)
+    // modulate their exact multi-light GGX response cleanly by denoised ReSTIR DI visibility
+    // with zero extra BVH rays in shading.
+    let crisp_spec=(rough<0.22 || metal>=0.50) && top0_w>=3e-4;
+    if !crisp_spec {
+        if top0_i!=0xffffffffu { tail_spec+=top0_spec; }
+        if top1_i!=0xffffffffu { tail_spec+=top1_spec; }
+    } else {
+        let u_center=vec2<f32>(0.0,0.0);
+        let trace_top1=top1_i!=0xffffffffu && top1_w>0.05*top0_w && top1_w>=3e-4;
+        if top1_i!=0xffffffffu && !trace_top1 { tail_spec+=top1_spec; }
+        let n_spec=select(0u,select(1u,2u,trace_top1),top0_i!=0xffffffffu);
+        for(var sk=0u;sk<n_spec;sk+=1u) {
+            var ss=top0_s;
+            if sk!=0u { ss=top1_s; }
+            let sc=select(top1_spec,top0_spec,sk==0u);
+            let vs=rl_rdi_spec_vis(input,ss,u_center);
+            spec_out=min(spec_out+sc*vs,vec3<f32>(65504.0));
+        }
     }
     if any(tail_spec>vec3<f32>(1e-6)) {
         let rdi_l=dot(max(rl_rdi_irrad,vec3<f32>(0.0)),vec3<f32>(0.2126,0.7152,0.0722));
