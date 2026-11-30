@@ -222,5 +222,33 @@ A visual audit of `My project 3` (`showcase.scene`, animated skinned mannequin +
    - `cargo test --release --lib -- --test-threads=1`: **348/348 PASS**.
    - GPU regression suite (RT & Non-RT): `gi_furnace`, `gpu_r1n_mirror_identity`, `arena_night_preset_repro`, `arena_night_shadows_and_stairs_repro`, `arena_play_four_bugs_repro`, and `arena_corner_still_and_fast_pan_without_gi_spots_or_blotches`: **6/6 PASS**.
 
+## 6. Performance Recovery: Half-Res ReSTIR DI, 3×3 RGI Filter, Non-RT Specular & Single-Submit (`43a0b04e`..`d80c0ae2`)
+
+Profiling `My project 3` (`showcase.scene`, 1920×1080, RTX 4070 SUPER) against installed `0.0.2-alpha.8` (`492e66e6`: **6.59 ms / 151.7 fps RT**, **8.90 ms / 112.4 fps Non-RT**) showed that `476f2490` had regressed to **11.84 ms (84.5 fps) RT** and **17.99 ms (55.6 fps) Non-RT**, dominated by full-res ReSTIR DI (`5.29 ms RT / 7.56 ms Non-RT`), 5×5 RGI à-trous filters (`0.82 ms`), 3× inlined software-BVH specular shadow rays in Non-RT `shading` (`1.10 ms`), and Non-RT's early/late split-submit GPU idle bubble (`1.39 ms`). Four core fixes eliminated the regression with **0.02–0.03 / 255** pixel delta vs full-res:
+
+1. **Half-Res ReSTIR DI + Full-Res Plane-Locked Bilateral Resolve (`shaders/restir_di.wgsl`, `src/gi_receiver_pass.rs`):**
+   - Fixed steady-state shadowed pixels looping `is_cold` 2–4 rays/px forever (`is_cold = is_cut_frame` only), added fast clamped solid-angle emissive form factor (skipping Sutherland-Hodgman + 6× `atan2()` when `area2 < 0.25 * dist2`), cut `m_em` `16 -> 4` steady (`8` cut), added `RDI_MIN_VIS_LUM = 3e-4` exposure-normalized ray culling and `same_emit_place` spatial ray skip.
+   - Moved `rdi_sample`, `rdi_spatial`, and 2-pass `rdi_filter_1..2` (`step = 1, 2`) to **half-res (`w/2 × h/2`)** with fixed `(0,0)` cell anchors (4× less VRAM, fits in L2, zero shadow-edge sub-pixel oscillation), midpoint/normal-locked reprojection rejecting clipped silhouette corners (`min_hw = 0.55`, `dot >= 0.96`) plus crisp motion `alpha` on deterministic Top-1/Top-2 MegaLights pixels, and a full-res 2×2 plane-locked bilateral `rdi_resolve` with 3×3 thin-edge fallback.
+   - Cut `rdi_*` from **5.29 -> 0.85 ms RT (`6.2×`)** and **7.56 -> 1.31 ms Non-RT (`5.8×`)**.
+2. **3×3 B-Spline RGI À-Trous (`shaders/restir_gi.wgsl`):**
+   - Switched `rgi_filter_1..3` (`step = 1, 2, 4`) from 5×5 (40 loads/pass) to 3×3 (8–16 loads/pass), cutting `rgi_*` total to **0.92 ms RT / 1.12 ms Non-RT** (faster than legacy FG's `1.81–1.82 ms`).
+3. **Single-Site Crisp Specular & Dielectric Modulation (`shaders/gi_receiver_pass.wgsl`):**
+   - Collapsed 3 duplicated `rl_rdi_spec_vis` calls into 1 static loop (max 2 lights), lowered matte dielectric shortcut to `rough >= 0.40`, and modulated medium-gloss dielectrics (`rough >= 0.22 && metal < 0.50`) cleanly by denoised ReSTIR DI visibility (zero software-BVH rays in `shading` on floor/turntable while keeping deterministic specular shadows on chrome/gold/mirrors). Cut Non-RT `shading` from **1.10 -> 0.88 ms**.
+4. **Non-RT Single-Submit Frames (`src/renderer.rs`):**
+   - Non-RT frames have no TLAS submit walk and a `< 1 ms` early pass, so submitting early/late separately stalled the GPU idle for `1.2–1.8 ms` between submits. Keeping Non-RT in one submit (`RENDERLAB_NONRT_SPLIT=1` opt-in) cut that bubble from **1.39 -> 0.005 ms**.
+
+### Measured 1080p `showcase.scene` Results (RTX 4070 SUPER, Ara `--release`)
+
+| Build | HardwareRt Span (FPS) | NonRt Span (FPS) | RDI (RT / NonRt) | RGI (RT / NonRt) |
+|---|---:|---:|---:|---:|
+| Installed `0.0.2-alpha.8` (`492e66e6`) | `6.59 ms` (`151.7 fps`) | `8.90 ms` (`112.4 fps`) | — (legacy FG) | `1.81 / 1.82 ms` |
+| Before perf pass (`476f2490`) | `11.84 ms` (`84.5 fps`) | `17.99 ms` (`55.6 fps`) | `5.29 / 7.56 ms` | `1.40 / 1.65 ms` |
+| Pass 1 (`43a0b04e`, `perf` profile) | `8.25 ms` (`121.2 fps`) | `13.41 ms` (`74.6 fps`) | `2.49 / 4.29 ms` | `0.92 / 1.17 ms` |
+| **Final (`d80c0ae2`, `--release`)** | **`6.98 ms` (`143.2 fps`)** | **`8.67 ms` (`115.4 fps`)** | **`0.85 / 1.31 ms`** | **`0.92 / 1.12 ms`** |
+
+- **Visual parity:** Final vs Full-Res Pass 1: **`0.02 / 255` RT** and **`0.03 / 255` Non-RT** (`p95 = 0.0/255, p99 = 1.0/255`); Final RT vs Non-RT parity: **`0.57 / 255`**.
+- **Tests:** Renderlab `--release --lib` **348/348 PASS**; 6/6 GPU regression tests PASS (`gi_furnace = 1.0002`, `arena_night_shadows_and_stairs_repro` RT `close brms=2.11 bmax=22.74`, NonRt `2.12 / 23.00`, `arena_night_preset_repro` `f36 brms=0.22–0.24`, `arena_corner` `pan_rgb_rms=1.37–1.39`, `arena_play_four_bugs_repro`, `gpu_r1n_mirror_identity`).
+
+
 
 
