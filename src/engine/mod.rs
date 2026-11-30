@@ -263,6 +263,9 @@ pub struct Engine {
     views: Vec<view::ViewEntry>,
     spare: Option<ViewId>,
     prewarm_pending: bool,
+    /// Live render debug overrides: sun shadow occlusion and GI multi-bounce (both default true).
+    sun_shadows: bool,
+    gi_bounce: bool,
     /// RENDERLAB_SCENE_DUMP: CPU copies of the scene for path-traced references (scene_dump.rs).
     dump: Option<scene_dump::Recorder>,
     /// Measurement: the live reference (`RENDERLAB_LIVE_REFERENCE`, live_reference.rs).
@@ -403,10 +406,12 @@ impl Engine {
             views: Vec::new(),
             spare: Some(renderer_first_view),
             prewarm_pending: std::env::var("RENDERLAB_PREWARM_PIPELINES").is_ok_and(|v| v == "1"),
+            sun_shadows: true,
+            gi_bounce: true,
             dump: scene_dump::Recorder::from_env(),
             live: live_reference::LiveReference::from_env(),
         };
-        settings::apply(&mut engine.renderer, &engine.state.settings)?;
+        settings::apply(&mut engine.renderer, &engine.state.settings, engine.gi_bounce)?;
         // Ticks are explicit from the start: the first frame runs the first tick's work.
         engine.renderer.begin_tick();
         engine.apply_lighting()?;
@@ -1002,7 +1007,7 @@ impl Engine {
                 "sky light must be finite and nonnegative",
             ));
         }
-        settings::apply(&mut self.renderer, &settings)?;
+        settings::apply(&mut self.renderer, &settings, self.gi_bounce)?;
         self.state.settings = settings;
         // Views' looks depend on the settings (temporal reconstruction): reapply on render.
         for view in &mut self.views {
@@ -1013,6 +1018,34 @@ impl Engine {
     }
     pub fn settings(&self) -> Settings {
         self.state.settings
+    }
+    /// Enables or disables sun shadow occlusion while keeping direct sun illumination active.
+    pub fn set_sun_shadows(&mut self, enabled: bool) -> Result<(), Error> {
+        if self.sun_shadows == enabled {
+            return Ok(());
+        }
+        let previous = self.sun_shadows;
+        self.sun_shadows = enabled;
+        self.apply_lighting()
+            .inspect_err(|_| self.sun_shadows = previous)
+    }
+    /// Whether sun shadow occlusion is enabled.
+    pub fn sun_shadows(&self) -> bool {
+        self.sun_shadows
+    }
+    /// Enables or disables multi-bounce diffuse GI while keeping sky occlusion active.
+    pub fn set_gi_bounce(&mut self, enabled: bool) -> Result<(), Error> {
+        if self.gi_bounce == enabled {
+            return Ok(());
+        }
+        let previous = self.gi_bounce;
+        self.gi_bounce = enabled;
+        settings::apply(&mut self.renderer, &self.state.settings, enabled)
+            .inspect_err(|_| self.gi_bounce = previous)
+    }
+    /// Whether multi-bounce diffuse GI is enabled.
+    pub fn gi_bounce(&self) -> bool {
+        self.gi_bounce
     }
     /// Publishes the sun, lights, sky and exposure. Everything is validated before the
     /// renderer changes, so a rejected call leaves the previous lighting in place.
@@ -1031,7 +1064,13 @@ impl Engine {
             Sky::Uniform(_) if sky_off => Sky::Uniform([0.0; 3]),
             other => other,
         };
-        let (lighting, shadows) = settings::lighting(sun, lights, lighting_sky, self.selected_exposure())?;
+        let (lighting, mut shadows) =
+            settings::lighting(sun, lights, lighting_sky, self.selected_exposure())?;
+        if !self.sun_shadows {
+            for request in &mut shadows.requests {
+                *request = crate::ShadowRequest::None;
+            }
+        }
         let atmosphere = settings::atmosphere(self.state.sky, &self.state.settings);
         atmosphere.validate()?;
         let (map, parameters) = match self.state.sky {

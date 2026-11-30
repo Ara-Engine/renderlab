@@ -517,15 +517,22 @@ fn tr1_clip_aabb(aabb_min:vec3<f32>,aabb_max:vec3<f32>,q:vec3<f32>)->vec3<f32> {
     let m=max(u.x,max(u.y,u.z));
     return select(q,c+v/m,m>1.0);
 }
-// Fast outer tap for 5-lobe Catmull-Rom: single integer placement+normal bucket + depth test
-// (avoids tr1_anchor_point, tr1_unpack_normal6 and tr1_second on the 4 outer cross taps).
-fn tr1_fast_outer_tap(t:vec2<i32>,s_id:u32,cur_nbits:u32,expected:f32,dist_tol:f32,size:vec2<u32>,scale:f32)->vec4<f32> {
+// Fast outer tap for C1-continuous 12-tap Catmull-Rom: exact placement, tangent-plane
+// (`tr1_anchor_point`, 4 pixel widths) and continuous normal (`>= 0.88`) checks matching
+// `tr1_tap`'s first slot, avoiding silhouette/grazing overshoot and discrete normal-bucket flicker.
+fn tr1_fast_outer_tap(t:vec2<i32>,s:Tr1Surface,cur_n:vec3<f32>,expected:f32,size:vec2<u32>,scale:f32)->vec4<f32> {
     if !tr1_inside(t,size) {return vec4<f32>(0.0);}
     let a=textureLoad(tr1_anchor_in,t,0).xy;
-    if (a.x&TR1_ID)!=s_id {return vec4<f32>(0.0);}
-    if s_id!=0u {
-        if (a.x&TR1_NORMAL_MASK)!=cur_nbits {return vec4<f32>(0.0);}
-        if abs(bitcast<f32>(a.y)-expected)>dist_tol {return vec4<f32>(0.0);}
+    if (a.x&TR1_ID)!=s.id {return vec4<f32>(0.0);}
+    if s.id!=0u {
+        let prev_n=tr1_unpack_normal6(a.x);
+        if tr1_dot(prev_n,cur_n)<0.88 {return vec4<f32>(0.0);}
+        let point=tr1_anchor_point(t,bitcast<f32>(a.y),vec2<f32>(size));
+        let diff=point-s.previous_point.xyz;
+        let reach=4.0*tr1.previous_eye.w*expected;
+        if abs(tr1_dot(s.previous_normal,diff))>reach {return vec4<f32>(0.0);}
+        let prev_reach=reach+0.16*sqrt(tr1_dot(diff,diff));
+        if abs(tr1_dot(prev_n,diff))>prev_reach {return vec4<f32>(0.0);}
     }
     let col=textureLoad(tr1_colour_in,t,0);
     return vec4<f32>(col.xyz*scale,select(0.0,1.0,col.w>0.0));
@@ -583,24 +590,25 @@ fn tr1_history(p:vec2<i32>,s:Tr1Surface,size:vec2<u32>)->Tr1History {
     h.window=tr1.windows.x;
     if blur>0.0 {h.window=min(h.window,1.0+tr1.windows.w/blur);}
     if shown==4u && (tr1.flags.y&TR1_CATMULL_ROM)!=0u && blur>0.0 {
-        // Slice 5: 5-lobe Catmull-Rom (Filmic SMAA / UE5 TSR): 4 inner taps already loaded +
-        // 4 cardinal outer cross taps (drops the 4 ~1% corners, cutting outer loads 3x).
+        // C1-continuous 12-tap Catmull-Rom: 4 inner taps already loaded + 8 cardinal outer taps
+        // (drops only the 4 ~0.1% diagonal corners, eliminating f >= 0.5 tap-jump edge flicker).
         let wx=tr1_catmull_rom(f.x);let wy=tr1_catmull_rom(f.y);
         let cur_n=select(s.previous_normal,-s.previous_normal,s.side==0u);
-        let cur_nbits=select(0u,tr1_pack_normal6(cur_n),s.id!=0u);
-        let dist_tol=0.04*expected+4.0*tr1.previous_eye.w*expected;
-        let nx=base.x+select(0,1,f.x>=0.5);
-        let ny=base.y+select(0,1,f.y>=0.5);
-        let t_l=tr1_fast_outer_tap(vec2<i32>(base.x-1,ny),s.id,cur_nbits,expected,dist_tol,size,scale);
-        let t_r=tr1_fast_outer_tap(vec2<i32>(base.x+2,ny),s.id,cur_nbits,expected,dist_tol,size,scale);
-        let t_t=tr1_fast_outer_tap(vec2<i32>(nx,base.y-1),s.id,cur_nbits,expected,dist_tol,size,scale);
-        let t_b=tr1_fast_outer_tap(vec2<i32>(nx,base.y+2),s.id,cur_nbits,expected,dist_tol,size,scale);
-        if t_l.w>0.0 && t_r.w>0.0 && t_t.w>0.0 && t_b.w>0.0 {
+        let tl0=tr1_fast_outer_tap(vec2<i32>(base.x-1,base.y),s,cur_n,expected,size,scale);
+        let tl1=tr1_fast_outer_tap(vec2<i32>(base.x-1,base.y+1),s,cur_n,expected,size,scale);
+        let tr0=tr1_fast_outer_tap(vec2<i32>(base.x+2,base.y),s,cur_n,expected,size,scale);
+        let tr1t=tr1_fast_outer_tap(vec2<i32>(base.x+2,base.y+1),s,cur_n,expected,size,scale);
+        let tt0=tr1_fast_outer_tap(vec2<i32>(base.x,base.y-1),s,cur_n,expected,size,scale);
+        let tt1=tr1_fast_outer_tap(vec2<i32>(base.x+1,base.y-1),s,cur_n,expected,size,scale);
+        let tb0=tr1_fast_outer_tap(vec2<i32>(base.x,base.y+2),s,cur_n,expected,size,scale);
+        let tb1=tr1_fast_outer_tap(vec2<i32>(base.x+1,base.y+2),s,cur_n,expected,size,scale);
+        if tl0.w>0.0 && tl1.w>0.0 && tr0.w>0.0 && tr1t.w>0.0 && tt0.w>0.0 && tt1.w>0.0 && tb0.w>0.0 && tb1.w>0.0 {
             let wx_mid=wx.y+wx.z;
             let wy_mid=wy.y+wy.z;
             let w_tot=wx_mid*wy_mid+(wx.x+wx.w)*wy_mid+wx_mid*(wy.x+wy.w);
             var sharp=inner[0]*(wx.y*wy.y)+inner[1]*(wx.z*wy.y)+inner[2]*(wx.y*wy.z)+inner[3]*(wx.z*wy.z);
-            sharp=(sharp+t_l.xyz*(wx.x*wy_mid)+t_r.xyz*(wx.w*wy_mid)+t_t.xyz*(wx_mid*wy.x)+t_b.xyz*(wx_mid*wy.w))/max(w_tot,1e-5);
+            sharp+=tl0.xyz*(wx.x*wy.y)+tl1.xyz*(wx.x*wy.z)+tr0.xyz*(wx.w*wy.y)+tr1t.xyz*(wx.w*wy.z);
+            sharp=(sharp+tt0.xyz*(wx.y*wy.x)+tt1.xyz*(wx.z*wy.x)+tb0.xyz*(wx.y*wy.w)+tb1.xyz*(wx.z*wy.w))/max(w_tot,1e-5);
             h.colour=clamp(sharp,lo,hi);
             h.window=min(tr1.windows.x,tr1.starts.x);
             if tr1.resample.x>0.0 {h.window=min(h.window,1.0+tr1.resample.x/blur);}
@@ -635,7 +643,6 @@ fn tr1_history(p:vec2<i32>,s:Tr1Surface,size:vec2<u32>)->Tr1History {
         var rgb_hi=tr1_box_rgb_hi;
         var have_box=s.id==tr1_self;
         if !have_box && tr1.mover_meta.z!=0u && s.id!=0u {
-            var m1=vec3<f32>(0.0);var m2=vec3<f32>(0.0);var cnt=0.0;
             box_lo=vec3<f32>(3.4e38);box_hi=vec3<f32>(-3.4e38);rgb_hi=vec3<f32>(0.0);
             for(var i=0;i<9;i+=1) {
                 if tr1_ring(i)!=s.id {continue;}
@@ -643,15 +650,8 @@ fn tr1_history(p:vec2<i32>,s:Tr1Surface,size:vec2<u32>)->Tr1History {
                 if !tr1_inside(t,size) {continue;}
                 let c=textureLoad(tr1_sample,tr1_map(t),0).xyz;
                 let ycc=tr1_rgb_to_ycocg(c);
-                m1+=ycc;m2+=ycc*ycc;cnt+=1.0;
                 box_lo=min(box_lo,ycc);box_hi=max(box_hi,ycc);
                 rgb_hi=max(rgb_hi,c);have_box=true;
-            }
-            if have_box && cnt>0.0 {
-                let mu=m1/cnt;
-                let sig=sqrt(max(m2/cnt-mu*mu,vec3<f32>(0.0)));
-                box_lo=max(box_lo,mu-sig*1.75);
-                box_hi=min(box_hi,mu+sig*1.75);
             }
         }
         if have_box {
@@ -663,7 +663,7 @@ fn tr1_history(p:vec2<i32>,s:Tr1Surface,size:vec2<u32>)->Tr1History {
                 let clamped_rgb=tr1_ycocg_to_rgb(clipped_ycc);
                 let big_jump=(tr1_box_flat || s.id!=tr1_self) && tr1.mover_meta.z!=0u && any(abs(h.colour-clamped_rgb)>max(rgb_hi*0.35,vec3<f32>(0.02)));
                 h.colour=clamped_rgb;
-                h.weight=select(min(h.weight,1.0),0.0,big_jump);
+                h.weight=select(min(h.weight,max(tr1.starts.y,2.0)),0.0,big_jump);
             }
         }
     }
@@ -990,27 +990,35 @@ fn tr1_store_single(p:vec2<i32>,s:Tr1Surface,film:vec4<f32>) {
     // between foreground and background objects): safe for large relight-jump history drops.
     tr1_box_flat=tr1_soft_box && !tr1_box_active && other<0 && s.id!=0u;
     if tr1_box_active || tr1_soft_box {
-        // Slice 5: YCoCg 3x3 neighborhood moments + variance AABB without 8x vertex-buffer normal loads.
+        // YCoCg 3x3 neighborhood box with normal-continuity guard: keep the full [min_ycc, max_ycc]
+        // hull on geometric/silhouette/moving edges so subpixel jitter never clips and flickers,
+        // and only apply gentle variance tightening on smooth flat interiors.
         var m1=vec3<f32>(0.0);var m2=vec3<f32>(0.0);var cnt=0.0;
         var min_ycc=vec3<f32>(3.4e38);var max_ycc=vec3<f32>(-3.4e38);
         var rgb_lo=vec3<f32>(3.4e38);var rgb_hi=vec3<f32>(-3.4e38);
+        var flat=tr1_box_flat;
         for(var i=0;i<9;i+=1) {
             let t=p+vec2<i32>(i%3,i/3)-vec2<i32>(1);
             if !tr1_inside(t,size) {continue;}
             if !tr1_box_active && tr1_ring(i)!=s.id {continue;}
+            if !tr1_box_active && i!=4 && abs(tr1_dot(s.normal,tr1_sample_normal(tr1_map(t),s.id)))<0.92 {flat=false;continue;}
             let c=textureLoad(tr1_sample,tr1_map(t),0).xyz;
             let ycc=tr1_rgb_to_ycocg(c);
             m1+=ycc;m2+=ycc*ycc;cnt+=1.0;
             min_ycc=min(min_ycc,ycc);max_ycc=max(max_ycc,ycc);
             rgb_lo=min(rgb_lo,c);rgb_hi=max(rgb_hi,c);
         }
-        let mu=m1/max(cnt,1.0);
-        let sig=sqrt(max(m2/max(cnt,1.0)-mu*mu,vec3<f32>(0.0)));
-        let gamma=select(1.75,1.25,tr1_box_active);
-        tr1_box_lo=max(min_ycc,mu-sig*gamma);
-        tr1_box_hi=min(max_ycc,mu+sig*gamma);
+        tr1_box_flat=flat;
+        tr1_box_lo=min_ycc;
+        tr1_box_hi=max_ycc;
+        if flat && cnt>=5.0 {
+            let mu=m1/cnt;
+            let sig=sqrt(max(m2/cnt-mu*mu,vec3<f32>(0.0)));
+            tr1_box_lo=max(min_ycc,mu-sig*2.0);
+            tr1_box_hi=min(max_ycc,mu+sig*2.0);
+        }
         tr1_box_rgb_hi=rgb_hi;
-        if tr1_soft_box && !tr1_box_active && (!tr1_box_flat || any(rgb_hi-rgb_lo>max(rgb_hi*0.25,vec3<f32>(2e-3)))) {
+        if tr1_soft_box && !tr1_box_active && (!flat || any(rgb_hi-rgb_lo>max(rgb_hi*0.25,vec3<f32>(2e-3)))) {
             tr1_mover_window=tr1.windows.x;
         }
     }

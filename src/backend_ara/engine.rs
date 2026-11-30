@@ -183,6 +183,9 @@ pub struct Engine {
     block_textures: Option<u32>,
     /// Whether frames are read back (`set_readback`).
     readback: bool,
+    /// Live render debug overrides: sun shadows and GI bounce (both default true).
+    sun_shadows: bool,
+    gi_bounce: bool,
     refusals: Vec<Refusal>,
     /// Frame sequences a view change, a removal or a settings or readback change ended,
     /// released at the next call that has the device.
@@ -258,6 +261,8 @@ impl Engine {
             textures: 0,
             block_textures: None,
             readback: true,
+            sun_shadows: true,
+            gi_bounce: true,
             refusals: Vec::new(),
             ended: Vec::new(),
         };
@@ -888,6 +893,27 @@ impl Engine {
     pub fn settings(&self) -> Settings {
         self.state.settings
     }
+    /// Enables or disables sun shadow occlusion while keeping direct sun illumination active.
+    pub fn set_sun_shadows(&mut self, enabled: bool) -> Result<(), Error> {
+        if self.sun_shadows != enabled {
+            self.sun_shadows = enabled;
+            self.restart();
+        }
+        Ok(())
+    }
+    /// Whether sun shadow occlusion is enabled.
+    pub fn sun_shadows(&self) -> bool {
+        self.sun_shadows
+    }
+    /// Enables or disables multi-bounce diffuse GI while keeping sky occlusion active.
+    pub fn set_gi_bounce(&mut self, enabled: bool) -> Result<(), Error> {
+        self.gi_bounce = enabled;
+        Ok(())
+    }
+    /// Whether multi-bounce diffuse GI is enabled.
+    pub fn gi_bounce(&self) -> bool {
+        self.gi_bounce
+    }
 
     /// Checks a view as the wgpu engine does, and records what this layer leaves out of
     /// one: view modes other than lit, and a look without post.
@@ -1076,13 +1102,17 @@ impl Engine {
         });
         let (lit, shadows) =
             lighting(Some(sun), &self.state.lights, self.state.sky, look.exposure)?;
-        let sun_shadows = shadows.requests.first().and_then(|r| match r {
-            crate::ShadowRequest::Directional { split_ends } => Some(SunShadows {
-                split_ends: split_ends.clone(),
-                disk_angle: shadows.directional_disk_angle,
-            }),
-            _ => None,
-        });
+        let sun_shadows = if self.sun_shadows {
+            shadows.requests.first().and_then(|r| match r {
+                crate::ShadowRequest::Directional { split_ends } => Some(SunShadows {
+                    split_ends: split_ends.clone(),
+                    disk_angle: shadows.directional_disk_angle,
+                }),
+                _ => None,
+            })
+        } else {
+            None
+        };
         let media = atmosphere(self.state.sky, &settings);
         let sky_map = match self.state.sky {
             Sky::Map {

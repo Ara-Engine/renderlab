@@ -55,7 +55,7 @@ fn primary_shadow_terminator(point:vec3<f32>,record:vec4<u32>,positions:array<ve
     let na=unit_normal(nmat*unit_normal(raw_na));
     let nb=unit_normal(nmat*unit_normal(raw_nb));
     let nc=unit_normal(nmat*unit_normal(raw_nc));
-    if min(dot(na,g),min(dot(nb,g),dot(nc,g)))<=0.5 {
+    if min(dot(na,g),min(dot(nb,g),dot(nc,g)))<=0.20 {
         return PrimaryTerminator(point,vec3<f32>(0.0),false);
     }
     let pa=world_position(positions[0],slot).xyz;
@@ -70,9 +70,10 @@ fn primary_shadow_terminator(point:vec3<f32>,record:vec4<u32>,positions:array<ve
     let da=min(dot(point-pa,na),0.0);
     let db=min(dot(point-pb,nb),0.0);
     let dc=min(dot(point-pc,nc),0.0);
-    let lift=-0.5*(da*na*w.x+db*nb*w.y+dc*nc*w.z);
+    let lift_raw=-0.5*(da*na*w.x+db*nb*w.y+dc*nc*w.z);
+    let lift=select(vec3<f32>(0.0),lift_raw,dot(lift_raw,g)>0.0);
     let ns=unit_normal(na*w.x+nb*w.y+nc*w.z);
-    if dot(ns,g)<=0.5 {
+    if dot(ns,g)<=0.25 {
         return PrimaryTerminator(point,vec3<f32>(0.0),false);
     }
     return PrimaryTerminator(point+lift,ns,true);

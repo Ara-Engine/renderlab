@@ -134,7 +134,7 @@ fn rdi_surface(id:vec2<u32>, size:vec2<u32>)->RdiSurface {
     s.shading=select(s.normal,unit_normal(n_interp),dot(n_interp,n_interp)>1e-12);
     if dot(s.shading,s.normal)<0.0 { s.shading=-s.shading; }
     s.shadow_world=s.world;
-    if min(dot(va.normal,g),min(dot(vb.normal,g),dot(vc.normal,g)))>0.5 {
+    if min(dot(va.normal,g),min(dot(vb.normal,g),dot(vc.normal,g)))>0.20 {
         let pa=va.world;let pb=vb.world;let pc=vc.world;
         let min_curve=min(
             min(dot(pb-pa,va.normal),dot(pc-pa,va.normal)),
@@ -144,7 +144,8 @@ fn rdi_surface(id:vec2<u32>, size:vec2<u32>)->RdiSurface {
             let da=min(dot(s.world-pa,va.normal),0.0);
             let db=min(dot(s.world-pb,vb.normal),0.0);
             let dc=min(dot(s.world-pc,vc.normal),0.0);
-            s.shadow_world=s.world-0.5*(da*va.normal*w.x+db*vb.normal*w.y+dc*vc.normal*w.z);
+            let lift_raw=-0.5*(da*va.normal*w.x+db*vb.normal*w.y+dc*vc.normal*w.z);
+            if dot(lift_raw,g)>0.0 { s.shadow_world=s.world+lift_raw; }
         }
     }
     s.epsilon=primary_epsilon(array<vec3<f32>,3>(ta.position,tb.position,tc.position),hit.placement);

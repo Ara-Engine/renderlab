@@ -201,4 +201,25 @@ A targeted root-cause audit of `690fb890` (including six user-circled defects on
   - Quiet run: `rt_night` (27 lanterns) **9.44 ms (105.9 fps)** (down from `11.09 ms / 90 fps`), `nonrt_night` **13.45 ms (74.4 fps)** (down from `19.45 ms / 51 fps` Slice 0 baseline and `16.83 ms` previous), `rt_dusk` **8.40 ms (119.0 fps)**, `nonrt_dusk` **11.73 ms (85.2 fps)**, `rt_night_pan` **8.38 ms (119.4 fps)**, `rt_noon_pan` **8.29 ms (120.6 fps)**.
   - Final test-batch run (light background GPU contention): `rt_night` `10.50 ms` (95.3 fps), `nonrt_night` `15.66 ms` (63.9 fps), `rt_dusk` `9.10 ms` (109.9 fps), `nonrt_dusk` `14.08 ms` (71.0 fps), `rt_night_pan` `9.58 ms` (104.4 fps).
 
+## 5. Showcase Motion, Character & Sun Shadow Quality Fixes + Live Debug Controls
+
+A visual audit of `My project 3` (`showcase.scene`, animated skinned mannequin + turntable + material swatches) on both `HardwareRt` and `NonRt` exposed three motion/character regressions from Slices 4–5 and one missing debug-inspection API:
+
+1. **Razor-sharp sun shadows on both `NonRt` and `HardwareRt` (`src/sun_sigma.rs`):**
+   - Slice 4's `sun_sigma` (`vd_sigma_lookup` 1-SPP DDA + `sun_sigma.wgsl` 3×3 filter with global `has_movers` reset & `cold_boost`) melted thin silhouette details (e.g. mannequin fingers) into fuzzy, jagged blobs during motion on both paths.
+   - Defaulted `sun_sigma::enabled()` to `false` (opt-in `RENDERLAB_SUN_SIGMA=1`), restoring exact 64-bit `vd_lookup` on `NonRt` and crisp `primary_vb_sun` on `HardwareRt`.
+2. **Smooth curved/skinned character GI & crease-free shadow terminators (`shaders/restir_gi.wgsl`, `shaders/primary_trace.wgsl`, `shaders/restir_di.wgsl`, `shaders/program_traced_entry.wgsl`):**
+   - `rgi_sample` now stores the smooth interpolated shading normal (`s.shading`) as its temporal/spatial filter guide and samples the cosine hemisphere around `s.shading` (keeping the flat geometric normal `s.normal` for ray-origin clearance and tilting grazing rays up to `dot(ray_d, s.normal) >= 0.03` above the triangle plane so curved limbs have zero facet steps and zero self-intersections). `rgi_filter_pass` and `rgi_resolve` use the midpoint-normal chord test (`abs(dot(normalize(n_c + n_q), dp))`) which is identically zero on planes, spheres, and cylinders.
+   - Skinned self-hits in `rgi_sample` (`batch_skinned(...)` with `cell.w == 0.0` in the static world cache) no longer emit missing-cell requests or mark crease pixels `unanswered` (`valid = false` black lines under arms/chest/pelvis); they accumulate soft ambient sky bounce (`rl_sky(up) * 0.15`), `rgi_spatial` stops resetting EMA every frame on `g_c.moved`, and `rgi_filter_pass` gathers valid coplanar neighbors when `!h_c.valid`.
+   - Relaxed Chiang shadow-terminator normal-divergence guard from `0.5` to `0.20` (`dot(lift_raw, g) > 0.0`) across `primary_trace.wgsl`, `restir_di.wgsl`, and `program_traced_entry.wgsl`.
+3. **Eliminated moving-edge TAA flicker (`shaders/temporal_resolve.wgsl`):**
+   - Replaced Slice 5's discontinuous 4-tap `f >= 0.5` jumping Catmull-Rom + exact 6-bit normal bucket check with a C1-continuous 12-tap Catmull-Rom (`tr1_fast_outer_tap` using `tr1_anchor_point` plane validation + continuous `dot >= 0.88`).
+   - Restored the `tr1_sample_normal` continuity check in `tr1_resolve` so geometric/silhouette/moving edges keep the full YCoCg `[min_ycc, max_ycc]` hull (variance tightening `mu ± 2.0 * sig` only on flat interiors `tr1_box_flat`), and stopped `tr1_soft_box` small clips from wiping history weight down to `1.0`.
+4. **Live Render Debug API (`src/engine/mod.rs`, `src/engine/settings.rs`, `src/backend_ara/engine.rs`):**
+   - Added `Engine::set_sun_shadows(bool)` / `sun_shadows()` (disables sun shadow occlusion while keeping direct sun illumination active) and `Engine::set_gi_bounce(bool)` / `gi_bounce()` (toggles multi-bounce GI while keeping sky occlusion active) for live in-editor pass toggling alongside existing AA, GI, local shadows, reflections, fog, post, and reference-shadow controls.
+5. **Verification:**
+   - `cargo test --release --lib -- --test-threads=1`: **348/348 PASS**.
+   - GPU regression suite (RT & Non-RT): `gi_furnace`, `gpu_r1n_mirror_identity`, `arena_night_preset_repro`, `arena_night_shadows_and_stairs_repro`, `arena_play_four_bugs_repro`, and `arena_corner_still_and_fast_pan_without_gi_spots_or_blotches`: **6/6 PASS**.
+
+
 

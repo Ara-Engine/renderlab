@@ -581,10 +581,14 @@ pub(crate) fn ablated_look(mut look: ViewLook) -> ViewLook {
 
 /// Applies the engine-wide `settings` to the renderer's estimators. Called only on change:
 /// re-applying identical GI settings is cheap, but the engine does not rely on it.
-pub(crate) fn apply(r: &mut Renderer, settings: &Settings) -> Result<(), Error> {
+pub(crate) fn apply(r: &mut Renderer, settings: &Settings, gi_bounce: bool) -> Result<(), Error> {
     r.set_local_shadows(settings.local_shadows)?;
     r.set_indirect(if settings.global_illumination {
-        indirect_measured(IndirectSettings::default())?
+        let mut ind = IndirectSettings::default();
+        if !gi_bounce {
+            ind.bounce = false;
+        }
+        indirect_measured(ind)?
     } else {
         IndirectSettings::off()
     })

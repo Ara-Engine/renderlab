@@ -10,11 +10,13 @@ use crate::pipeline_compilation::PipelineDevice;
 /// WGSL `SigmaFrame` byte size (10 vec4s = 160 bytes).
 const SIGMA_FRAME_BYTES: u64 = 160;
 
-/// Enabled by default on both paths; set `RENDERLAB_SUN_SIGMA=0` to revert to legacy
-/// `primary_vb_sun` (RT) and 64-bit `vd_lookup` (Non-RT).
+/// Opt-in 1-SPP SIGMA sun shadow denoiser (`RENDERLAB_SUN_SIGMA=1`).
+/// Default off: HardwareRt uses `primary_vb_sun` (stratified R2 + history/held tiles) and
+/// NonRt uses 64-bit deterministic `vd_lookup` so thin casters (fingers, foliage) stay sharp
+/// and noise-free during camera and character motion.
 pub(crate) fn enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("RENDERLAB_SUN_SIGMA").map_or(true, |v| v != "0"))
+    *ON.get_or_init(|| std::env::var("RENDERLAB_SUN_SIGMA").is_ok_and(|v| v == "1"))
 }
 
 /// Per-view ping-pong targets and temporal history for SIGMA sun shadow denoising.
