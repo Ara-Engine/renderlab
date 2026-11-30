@@ -11,6 +11,10 @@ pub enum Tonemapper {
     /// AgX inset-matrix filmic curve: smooth highlight desaturation with zero hue skew on
     /// saturated emissives, neon signs, and bright skies.
     AgX,
+    /// Khronos PBR Neutral: preserves midtone colour accuracy without hue skew and rolls
+    /// highlights smoothly to white. Evaluated analytically in float32 because its `min(r,g,b)`
+    /// toe crease cannot be represented monotonically by a trilinear 3D cube LUT.
+    PbrNeutral,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -123,6 +127,7 @@ impl PostSettings {
             Tonemapper::Reinhard => 0.0,
             Tonemapper::Filmic => 1.0,
             Tonemapper::AgX => 2.0,
+            Tonemapper::PbrNeutral => 3.0,
         };
         [
             self.bloom,
@@ -264,6 +269,12 @@ mod tests {
         assert_eq!(rec[20], 1.25);
         assert_eq!(rec[21], 1.0);
         assert_eq!(rec[22], 0.5);
+        let neutral = PostSettings {
+            tonemapper: Tonemapper::PbrNeutral,
+            ..Default::default()
+        };
+        neutral.validate().unwrap();
+        assert_eq!(neutral.record(1, 1080, 16, false)[15], 3.0);
         agx.bloom_threshold = -0.1;
         assert!(agx.validate().is_err());
         agx.bloom_threshold = 0.0;

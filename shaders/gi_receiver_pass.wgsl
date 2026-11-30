@@ -288,7 +288,7 @@ fn fg_rand4(id:vec2<u32>,frame:u32)->vec4<f32> {
     return vec4<f32>(u0,u1,u2,u3);
 }
 
-struct FgSurface { world:vec3<f32>, prev_world:vec3<f32>, normal:vec3<f32>, shading:vec3<f32>, epsilon:f32, placement:u32, moved:bool };
+struct FgSurface { world:vec3<f32>, smooth_world:vec3<f32>, prev_world:vec3<f32>, normal:vec3<f32>, shading:vec3<f32>, epsilon:f32, placement:u32, moved:bool, skinned:bool };
 fn fg_surface(id:vec2<u32>,size:vec2<u32>)->FgSurface { return fg_surface_at(id,size,true); }
 fn fg_surface_at(id:vec2<u32>,size:vec2<u32>,shading:bool)->FgSurface {
     var s:FgSurface;
@@ -303,6 +303,7 @@ fn fg_surface_at(id:vec2<u32>,size:vec2<u32>,shading:bool)->FgSurface {
     let w=vec3<f32>(1.0-hit.bary.x-hit.bary.y,hit.bary);
     let local_p=receiver_point(a.position,b.position,c.position,w);
     s.world=world_position(local_p,hit.placement).xyz;
+    s.smooth_world=s.world;
     let half=arrayLength(&models)/2u;
     var rigid_moved=false;
     s.prev_world=s.world;
@@ -316,14 +317,38 @@ fn fg_surface_at(id:vec2<u32>,size:vec2<u32>,shading:bool)->FgSurface {
             || any(abs(cur_m[3]-prev_m[3])>eps);
         if rigid_moved { s.prev_world=(prev_m*vec4<f32>(local_p,1.0)).xyz; }
     }
-    s.moved=rigid_moved || batch_skinned(primary_batch_info(hit.batch));
+    s.skinned=batch_skinned(primary_batch_info(hit.batch));
+    s.moved=rigid_moved || s.skinned;
     let g=unit_normal(primary_geometric(a.position,b.position,c.position,hit.placement));
     s.normal=select(-g,g,dot(g,lighting.eye-s.world)>=0.0);
     s.shading=s.normal;
     if shading {
-        let n=vertex_output(a).normal*w.x+vertex_output(b).normal*w.y+vertex_output(c).normal*w.z;
+        let va=vertex_output(a).normal;
+        let vb=vertex_output(b).normal;
+        let vc=vertex_output(c).normal;
+        let n=va*w.x+vb*w.y+vc*w.z;
         s.shading=select(s.normal,unit_normal(n),dot(n,n)>1e-12);
         if dot(s.shading,s.normal)<0.0 {s.shading=-s.shading;}
+        // Chiang 2019 convex smooth-surface sagitta lift (identical to primary_shadow_terminator;
+        // zero on flat and concave triangles) so GI rays on curved/beveled limbs never self-hit.
+        if dot(va,va)>1e-8 && dot(vb,vb)>1e-8 && dot(vc,vc)>1e-8 {
+            var na=unit_normal(va); if dot(na,s.normal)<0.0 {na=-na;}
+            var nb=unit_normal(vb); if dot(nb,s.normal)<0.0 {nb=-nb;}
+            var nc=unit_normal(vc); if dot(nc,s.normal)<0.0 {nc=-nc;}
+            if min(dot(na,s.normal),min(dot(nb,s.normal),dot(nc,s.normal)))>0.20 {
+                let pa=world_position(a.position,hit.placement).xyz;
+                let pb=world_position(b.position,hit.placement).xyz;
+                let pc=world_position(c.position,hit.placement).xyz;
+                let min_curve=min(min(dot(pb-pa,na),dot(pc-pa,na)),min(min(dot(pa-pb,nb),dot(pc-pb,nb)),min(dot(pa-pc,nc),dot(pb-pc,nc))));
+                if min_curve<-1e-6 {
+                    let da=min(dot(s.world-pa,na),0.0);
+                    let db=min(dot(s.world-pb,nb),0.0);
+                    let dc=min(dot(s.world-pc,nc),0.0);
+                    let lift_raw=-0.5*(da*na*w.x+db*nb*w.y+dc*nc*w.z);
+                    if dot(lift_raw,s.normal)>0.0 { s.smooth_world=s.world+lift_raw; }
+                }
+            }
+        }
     }
     s.epsilon=primary_epsilon(array<vec3<f32>,3>(a.position,b.position,c.position),hit.placement);
     s.placement=record.x;

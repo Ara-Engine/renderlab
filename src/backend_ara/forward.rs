@@ -4724,16 +4724,15 @@ fn frame(
                 &identity
             }
         };
-        let lut = Texture::volume(gpu, colour_lut.size, Format::Rgba8)?;
-        let texels: Vec<u8> = colour_lut
-            .rgb
-            .iter()
-            .flat_map(|v| {
-                v.map(|x| (x * 255.0).round() as u8)
-                    .into_iter()
-                    .chain([255])
-            })
-            .collect();
+        let lut = Texture::volume(gpu, colour_lut.size, Format::Rgba16Float)?;
+        let one = crate::transparency::f16_bits(1.0).to_le_bytes();
+        let mut texels = Vec::with_capacity(colour_lut.rgb.len() * 8);
+        for v in &colour_lut.rgb {
+            for c in v {
+                texels.extend_from_slice(&crate::transparency::f16_bits(*c).to_le_bytes());
+            }
+            texels.extend_from_slice(&one);
+        }
         post_buffers.push(transfer::upload(
             gpu, &mut graph, &mut rec, lut.image, &texels,
         )?);

@@ -47,7 +47,24 @@ fn agx_curve(v:vec3<f32>)->vec3<f32> {
     return pow(out_srgb,vec3<f32>(2.2));
 }
 
+fn pbr_neutral_curve(v:vec3<f32>)->vec3<f32> {
+    // Khronos PBR Neutral tone mapper (Apache-2.0): exact specification.
+    // Preserves midtone chromaticity without hue skew and rolls highlights smoothly to white.
+    let c=max(v,vec3<f32>(0.0));
+    let x=min(c.r,min(c.g,c.b));
+    let offset=select(0.04,x-6.25*x*x,x<0.08);
+    let shifted=c-vec3<f32>(offset);
+    let peak=max(shifted.r,max(shifted.g,shifted.b));
+    if peak<=0.76 {return shifted;}
+    let d=1.0-0.24*0.24/(peak-0.52);
+    let t=1.0-1.0/(1.0+0.15*(peak-d));
+    return mix(shifted*(d/peak),vec3<f32>(d),t);
+}
+
 fn tone(x:vec3<f32>)->vec3<f32> {
+    if settings.white.w>2.5 {
+        return pbr_neutral_curve(x);
+    }
     if settings.white.w>1.5 {
         return agx_curve(x);
     }

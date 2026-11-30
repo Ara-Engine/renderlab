@@ -508,7 +508,7 @@ impl PostGpu {
                     height: 2,
                     depth_or_array_layers: 2,
                 },
-                F::Rgba8Unorm,
+                F::Rgba16Float,
                 wgpu::TextureDimension::D3,
             ),
             lut_custom: false,
@@ -532,27 +532,28 @@ impl PostGpu {
                 r,
                 "post colour LUT",
                 size,
-                wgpu::TextureFormat::Rgba8Unorm,
+                wgpu::TextureFormat::Rgba16Float,
                 wgpu::TextureDimension::D3,
             );
             self.retired_luts
                 .push((r.submissions, std::mem::replace(&mut self.lut, next)));
         }
-        let bytes: Vec<u8> = lut
-            .rgb
-            .iter()
-            .flat_map(|v| {
-                v.map(|x| (x * 255.0).round() as u8)
-                    .into_iter()
-                    .chain([255])
-            })
-            .collect();
+        // Display-linear LUTs stored in half-float eliminate 8-bit linear shadow quantization
+        // (1/255 linear = 13 sRGB codes in Rgba8Unorm) while staying hardware-filterable everywhere.
+        let one = crate::transparency::f16_bits(1.0).to_le_bytes();
+        let mut bytes = Vec::with_capacity(lut.rgb.len() * 8);
+        for v in &lut.rgb {
+            for c in v {
+                bytes.extend_from_slice(&crate::transparency::f16_bits(*c).to_le_bytes());
+            }
+            bytes.extend_from_slice(&one);
+        }
         r.queue.write_texture(
             self.lut.texture.as_image_copy(),
             &bytes,
             wgpu::TexelCopyBufferLayout {
                 offset: 0,
-                bytes_per_row: Some(lut.size * 4),
+                bytes_per_row: Some(lut.size * 8),
                 rows_per_image: Some(lut.size),
             },
             size,

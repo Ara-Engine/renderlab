@@ -330,10 +330,14 @@ fn rgi_store_sh(
     rgi_sh_buf[at+1u]=vec4<u32>(p2,p3,p4,p5);
 }
 
-fn rgi_sh_irrad_luma(sh:array<vec3<f32>,4>,n:vec3<f32>)->f32 {
+fn rgi_sh_eval_rgb(sh:array<vec3<f32>,4>,n:vec3<f32>)->vec3<f32> {
     let e=sh[0]*0.8862269254527579
         +(sh[1]*n.y+sh[2]*n.z+sh[3]*n.x)*1.0233267079464885;
-    return fg_luminance(max(e,vec3<f32>(0.0)));
+    return max(e,vec3<f32>(0.0));
+}
+
+fn rgi_sh_irrad_luma(sh:array<vec3<f32>,4>,n:vec3<f32>)->f32 {
+    return fg_luminance(rgi_sh_eval_rgb(sh,n));
 }
 
 var<workgroup> rgi_wg_asked:atomic<u32>;
@@ -418,7 +422,11 @@ fn rgi_request_missing_cell() {
 
         // Frame 0 / cut traces 2 antithetic blue-noise rays; steady frames trace 1 ray/half-px.
         let n_rays=select(1u,2u,fg_state[3]==0u);
-        let origin=fma(s.normal,vec3<f32>(s.epsilon),s.world);
+        let px=min(id.xy*2u+vec2<u32>(chosen_sub&1u,chosen_sub>>1u),size-vec2<u32>(1u));
+        let dist=length(s.world-primary_ray(px,size).near);
+        // Flat/concave triangles keep exact s.world; smooth convex curves lift onto the Chiang
+        // micro-surface so grazing GI rays on smooth limbs never self-hit flat proxy facets.
+        let origin=fma(s.normal,vec3<f32>(s.epsilon),s.smooth_world);
         var sky_sh=array<vec3<f32>,4>(vec3<f32>(0.0),vec3<f32>(0.0),vec3<f32>(0.0),vec3<f32>(0.0));
         var bounce_sh=array<vec3<f32>,4>(vec3<f32>(0.0),vec3<f32>(0.0),vec3<f32>(0.0),vec3<f32>(0.0));
         var cur_m=0u;
@@ -431,7 +439,7 @@ fn rgi_request_missing_cell() {
             // Keep rays above the geometric triangle so smooth-hemisphere sampling on curved
             // limbs/cylinders never self-intersects the flat facet while staying bit-smooth.
             let g_nd=dot(d,ray_norm);
-            let ray_d=select(d,unit_normal(d+ray_norm*(0.03-g_nd)),g_nd<0.03);
+            let ray_d=select(d,unit_normal(d+ray_norm*(0.06-g_nd)),g_nd<0.06);
             let traced=rl_cast(origin,ray_d,s.epsilon);
             if traced.record.x==0u {
                 cur_m+=1u;
@@ -464,8 +472,18 @@ fn rgi_request_missing_cell() {
                         rad_exp=rl_finite(cell.rgb*lighting.exposure);
                     } else if hit_skinned && bounce_on {
                         // Skinned meshes carry no world-cache cells: approximate diffuse self-bounce
-                        // from ambient sky instead of marking the crease invalid (black hole).
-                        rad_exp=rl_finite(rl_sky(vec3<f32>(0.0,1.0,0.0),0.0)*0.15);
+                        // from ambient sky + directional sun so lit creases never collapse to black holes.
+                        var hit_n=unit_normal(rl_cache_geometric);
+                        if dot(hit_n,d)>0.0 { hit_n=-hit_n; }
+                        var skin_rad=rl_sky(hit_n,1.0)*0.22;
+                        if lighting.count>0u && lights[0].kind.x==0u {
+                            let sun_l=-lights[0].travel_outer.xyz;
+                            let sun_nd=max(dot(hit_n,sun_l),0.0);
+                            if sun_nd>0.0 {
+                                skin_rad+=exposed_product(lights[0].rgb_inner.rgb,vec3<f32>(sun_nd*(0.20/RGI_PI)));
+                            }
+                        }
+                        rad_exp=rl_finite(skin_rad);
                     }
                     if any(rad_exp>vec3<f32>(0.0)) {
                         let val=rl_finite(rad_exp*sh_gain);
@@ -483,8 +501,6 @@ fn rgi_request_missing_cell() {
             }
         }
         rgi_store_slot(wbank,h_idx,half_px,geom,RgiReservoir());
-        let px=min(id.xy*2u+vec2<u32>(chosen_sub&1u,chosen_sub>>1u),size-vec2<u32>(1u));
-        let dist=length(s.world-primary_ray(px,size).near);
         let dh=fg_hash(h_idx^(frame*0x9e3779b1u));
         let d=((f32(dh&255u)+f32((dh>>8u)&255u))*(1.0/510.0)-0.5)*(1.0/127.0);
         rgi_store_sh(2u,h_idx,half_px,sky_sh,bounce_sh,g_norm,dist,ph&15u,select(0u,1u,cur_m>0u),d);
@@ -644,9 +660,15 @@ fn rgi_request_missing_cell() {
                             if any(q<vec2<i32>(0)) || any(q>=vec2<i32>(h_size)) {continue;}
                             let q_idx=u32(q.y)*h_size.x+u32(q.x);
                             let pg=rgi_load_geom(rbank,q_idx,half_px);
-                            if !pg.valid || pg.ph!=g_c.ph || dot(pg.normal,g_c.normal)<0.95 {continue;}
+                            let n_min=select(0.95,0.92,g_c.moved);
+                            if !pg.valid || pg.ph!=g_c.ph || dot(pg.normal,g_c.normal)<n_min {continue;}
                             let dp_p=pg.world-prev_world;
-                            if max(abs(dot(g_c.normal,dp_p)),abs(dot(pg.normal,dp_p)))>prev_plane_tol {continue;}
+                            let perr_p=select(
+                                max(abs(dot(g_c.normal,dp_p)),abs(dot(pg.normal,dp_p))),
+                                abs(dot(unit_normal(g_c.normal+pg.normal),dp_p)),
+                                g_c.moved,
+                            );
+                            if perr_p>prev_plane_tol {continue;}
                             let th=rgi_load_sh(rbank,q_idx,half_px);
                             if !th.valid {continue;}
                             let bw=select(1.0-fr.x,fr.x,o.x!=0)*select(1.0-fr.y,fr.y,o.y!=0);
@@ -906,9 +928,12 @@ fn rgi_filter_pass(id:vec2<u32>,step:i32,src_bank:u32,dst_bank:u32) {
         w_tot+=w;
     }
 
-    // Relaxed 3x3 fallback for 1-pixel thin edges / sharp creases.
+    // Relaxed 3x3 fallback for 1-pixel thin edges / sharp bevels: evaluate each neighbor's
+    // actual irradiance at its own normal and blend smoothly to isotropic L0 SH as nd drops,
+    // preventing misaligned directional L1 SH lobes from evaluating negative/black on bevels.
     if w_tot<=1e-6 {
         let own_h=vec2<i32>(id>>vec2<u32>(1u));
+        let inv_y0=1.0/0.8862269254527579;
         for(var dy=-1;dy<=1;dy+=1) {
             for(var dx=-1;dx<=1;dx+=1) {
                 let q=own_h+vec2<i32>(dx,dy);
@@ -917,15 +942,21 @@ fn rgi_filter_pass(id:vec2<u32>,step:i32,src_bank:u32,dst_bank:u32) {
                 let g_q=rgi_load_geom(wbank,q_idx,half_px);
                 if !g_q.valid {continue;}
                 let nd=dot(s.shading,g_q.normal);
-                if nd<=0.20 {continue;}
+                if nd<=-0.10 {continue;}
                 let h_q=rgi_load_sh(src_bank,q_idx,half_px);
                 if !h_q.valid {continue;}
                 let dp=g_q.world-s.world;
-                let perr=max(abs(dot(s.shading,dp)),abs(dot(g_q.normal,dp)));
-                let w=nd/(1.0+perr/max(plane_tol,1e-4));
-                for(var j=0u;j<4u;j+=1u) {
-                    sky_sh[j]+=h_q.sky[j]*w;
-                    bounce_sh[j]+=h_q.bounce[j]*w;
+                let perr=abs(dot(unit_normal(s.shading+g_q.normal),dp));
+                let id_w=select(0.25,1.0,g_q.ph==ph8);
+                let w=max(nd,0.05)*id_w/(1.0+perr/max(plane_tol,1e-4));
+                let dir_w=clamp((nd-0.45)/0.40,0.0,1.0);
+                let iso_sky0=rgi_sh_eval_rgb(h_q.sky,g_q.normal)*inv_y0;
+                let iso_bnc0=rgi_sh_eval_rgb(h_q.bounce,g_q.normal)*inv_y0;
+                sky_sh[0]+=mix(iso_sky0,h_q.sky[0],dir_w)*w;
+                bounce_sh[0]+=mix(iso_bnc0,h_q.bounce[0],dir_w)*w;
+                for(var j=1u;j<4u;j+=1u) {
+                    sky_sh[j]+=h_q.sky[j]*(dir_w*w);
+                    bounce_sh[j]+=h_q.bounce[j]*(dir_w*w);
                 }
                 w_tot+=w;
             }
@@ -933,7 +964,8 @@ fn rgi_filter_pass(id:vec2<u32>,step:i32,src_bank:u32,dst_bank:u32) {
     }
 
     let inv_exp=1.0/max(lighting.exposure,1e-30);
-    let scale=select(0.0,inv_exp/w_tot,w_tot>1e-6);
+    let has_gi=w_tot>1e-6;
+    let scale=select(0.0,inv_exp/w_tot,has_gi);
     for(var k=0u;k<4u;k+=1u) {
         gi_rx_sky[k]=sky_sh[k]*scale;
         gi_rx_bounce[k]=bounce_sh[k]*scale;
@@ -941,7 +973,7 @@ fn rgi_filter_pass(id:vec2<u32>,step:i32,src_bank:u32,dst_bank:u32) {
     for(var k=4u;k<9u;k+=1u) {
         gi_rx_sky[k]=vec3<f32>(0.0);
     }
-    gi_rx_valid=true;
+    gi_rx_valid=has_gi;
     gi_rx_absolute=true;
     gi_rx_normal=s.shading;
     let at=id.y*size.x+id.x;
