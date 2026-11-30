@@ -215,6 +215,11 @@ fn late_parts() -> bool {
     *ON.get_or_init(|| std::env::var("RENDERLAB_LATE_PARTS").map_or(true, |v| v != "0"))
 }
 
+fn nonrt_split() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("RENDERLAB_NONRT_SPLIT").is_ok_and(|v| v == "1"))
+}
+
 impl Renderer {
     /// Submits the commands encoded so far and continues in a fresh encoder; returns the time
     /// the submit took.
@@ -3677,13 +3682,11 @@ impl Renderer {
                 self.write_sun_sigma_frame(camera);
             }
         }
-        // P-NRT3: lit traced frames submit their first half (skinning, clusters, shadows,
-        // atmosphere, visibility, optional materials and sun visibility) before GI/post preparation
-        // and the second half is encoded, so the GPU starts while the CPU still works. Every
-        // queue write of the late preparation and encoding lands before the second submit and
-        // touches only buffers the first half does not read (GI cache, post, transparency), and
-        // both halves run in the same queue order, so the frame's results are unchanged.
-        let split = lit && traced && !temporal;
+        // P-NRT3 / sunrt-3: hardware-RT traced frames split early/late submits so TLAS-bearing
+        // late passes overlap CPU preparation; Non-RT frames have no TLAS submit walk and short
+        // (< 1 ms) early passes, so keeping Non-RT in one submit eliminates the 1.2-1.8 ms GPU
+        // idle gap between early and late (`RENDERLAB_NONRT_SPLIT=1` restores two submits).
+        let split = lit && traced && !temporal && (self.hardware_shadows.is_some() || nonrt_split());
         let mut early_submit = std::time::Duration::ZERO;
         // RENDERLAB_SUBMIT_LOG: the late window's CPU parts (GI/post preparation, then the
         // time from the early submit's return to the late submit's return).

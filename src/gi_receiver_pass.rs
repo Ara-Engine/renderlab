@@ -364,10 +364,10 @@ struct RgiPipelines {
     filter3: Owned<wgpu::ComputePipeline>,
     resolve: Owned<wgpu::ComputePipeline>,
     rgi_group: Owned<wgpu::BindGroupLayout>,
-    /// Unified ReSTIR DI (Slice 2): sample, spatial, filter1 (1), filter2 (2),
-    /// filter3_commit (4 -> gi_prepared) for standard local lights, plus filter3 (4) and
-    /// filter4 (8 -> gi_prepared) for wide-penumbra emissives/large area lights.
-    rdi: [Owned<wgpu::ComputePipeline>; 6],
+    /// Unified Half-Res ReSTIR DI (Slice 2): half-res sample, spatial, filter1 (step=1),
+    /// optional filter2 (step=2 on wide-penumbra emissives/large area lights), plus full-res
+    /// plane-locked bilateral resolve committing to gi_prepared + rdi_local tail.
+    rdi: [Owned<wgpu::ComputePipeline>; 5],
     rdi_group: Owned<wgpu::BindGroupLayout>,
 }
 
@@ -538,9 +538,9 @@ pub(super) struct Targets {
     rgi_res_buf: Option<Buffer>,
     /// Half-res 3-bank demodulated L1 SH temporal history + à-trous scratch (binding 35, 3 x half_px x 32 B).
     rgi_sh_buf: Option<Buffer>,
-    /// Full-res double-buffered Unified ReSTIR DI reservoirs + geometry guides (binding 32, 2 x px x 24 B).
+    /// Half-res double-buffered Unified ReSTIR DI reservoirs + geometry guides (binding 32, 2 x half_px x 24 B).
     rdi_res_buf: Option<Buffer>,
-    /// Full-res 3-bank Unified ReSTIR DI temporal EMA + à-trous scratch (binding 33, 3 x px x 16 B).
+    /// Half-res 3-bank Unified ReSTIR DI temporal EMA + à-trous scratch (binding 33, 3 x half_px x 16 B).
     rdi_hist_buf: Option<Buffer>,
     gather_frame: u32,
     previous_vp: Option<glam::Mat4>,
@@ -581,8 +581,8 @@ impl Renderer {
         let max_bind = u64::from(self.device.limits().max_storage_buffer_binding_size);
         let rgi_res_bytes = (2 * half_px * RGI_SLOT_BYTES).max(RGI_SLOT_BYTES);
         let rgi_sh_bytes = (3 * half_px * RGI_HIST_BYTES).max(RGI_HIST_BYTES);
-        let rdi_res_bytes = (2 * pixels * RDI_RES_BYTES).max(RDI_RES_BYTES);
-        let rdi_hist_bytes = (3 * pixels * RDI_HIST_BYTES).max(RDI_HIST_BYTES);
+        let rdi_res_bytes = (2 * half_px * RDI_RES_BYTES).max(RDI_RES_BYTES);
+        let rdi_hist_bytes = (3 * half_px * RDI_HIST_BYTES).max(RDI_HIST_BYTES);
         let values_with_rdi_bytes = ((pixels + pixels.div_ceil(3)) * BYTES).max(BYTES * 2);
         let rgi_allowed =
             program::final_gather() && rgi_res_bytes <= max_bind && rgi_sh_bytes <= max_bind;
@@ -1006,9 +1006,8 @@ impl Renderer {
                     build_entry(&rdi_layout, "rdi_sample"),
                     build_entry(&rdi_layout, "rdi_spatial"),
                     build_entry(&rdi_layout, "rdi_filter_1"),
-                    build_entry(&rdi_layout, "rdi_filter_2_commit"),
                     build_entry(&rdi_layout, "rdi_filter_2"),
-                    build_entry(&rdi_layout, "rdi_filter_3_commit"),
+                    build_entry(&rdi_layout, "rdi_resolve"),
                 ],
                 rdi_group,
             });
@@ -1131,17 +1130,12 @@ impl Renderer {
                         wgpu::BindGroupEntry { binding: 33, resource: rdi_hist_buf.value.as_entire_binding() },
                     ],
                 });
-                let full_grid = [target.size[0].div_ceil(8), target.size[1].div_ceil(4)];
-                let [rdi_sample, rdi_spatial, rdi_filter_1, rdi_filter_2_commit, rdi_filter_2, rdi_filter_3_commit] = &rgi.rdi;
-                dispatch("rdi_sample", rdi_sample, &rdi_bg, Some(full_grid));
-                dispatch("rdi_spatial", rdi_spatial, &rdi_bg, Some(full_grid));
-                dispatch("rdi_filter_1", rdi_filter_1, &rdi_bg, Some(full_grid));
-                if target.rdi_wide {
-                    dispatch("rdi_filter_2", rdi_filter_2, &rdi_bg, Some(full_grid));
-                    dispatch("rdi_filter_3", rdi_filter_3_commit, &rdi_bg, Some(full_grid));
-                } else {
-                    dispatch("rdi_filter_2", rdi_filter_2_commit, &rdi_bg, Some(full_grid));
-                }
+                let [rdi_sample, rdi_spatial, rdi_filter_1, rdi_filter_2, rdi_resolve] = &rgi.rdi;
+                dispatch("rdi_sample", rdi_sample, &rdi_bg, Some(half_grid));
+                dispatch("rdi_spatial", rdi_spatial, &rdi_bg, Some(half_grid));
+                dispatch("rdi_filter_1", rdi_filter_1, &rdi_bg, Some(half_grid));
+                dispatch("rdi_filter_2", rdi_filter_2, &rdi_bg, Some(half_grid));
+                dispatch("rdi_resolve", rdi_resolve, &rdi_bg, None);
             }
             return;
         }
@@ -1261,7 +1255,7 @@ mod tests {
                 assert!(matches!(written, Ok(Ok(_))), "SPIR-V of {}", entry.name);
                 checked += 1;
             }
-            assert!(checked >= 13, "expected rgi_* (6) + rdi_* (6) + gi_receiver_pass (1) entries, got {checked}");
+            assert!(checked >= 12, "expected rgi_* (6) + rdi_* (5) + gi_receiver_pass (1) entries, got {checked}");
         }
     }
     #[test]
