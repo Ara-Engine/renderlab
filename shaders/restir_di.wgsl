@@ -305,6 +305,12 @@ fn rdi_eval_analytical(light_idx:u32, world:vec3<f32>, shading:vec3<f32>)->RdiEv
     return RdiEval(irrad_exp,l,fg_luminance(irrad_exp));
 }
 
+fn rdi_emitter_placement(tri_idx:u32)->u32 {
+    let n_emit=gi_word(GI_H_EMITTER_COUNT);
+    if tri_idx>=n_emit { return 0xffffffffu; }
+    return gi_word(gi_word(GI_H_EMITTERS)+tri_idx*GI_EMITTER_WORDS+13u);
+}
+
 fn rdi_eval_emissive(tri_idx:u32, world:vec3<f32>, shading:vec3<f32>)->RdiEval {
     let n_emit=gi_word(GI_H_EMITTER_COUNT);
     if tri_idx>=n_emit { return RdiEval(vec3<f32>(0.0),shading,0.0); }
@@ -314,6 +320,28 @@ fn rdi_eval_emissive(tri_idx:u32, world:vec3<f32>, shading:vec3<f32>)->RdiEval {
     let a=gi_emitter_vec(r);
     let e1=gi_emitter_vec(r+3u);
     let e2=gi_emitter_vec(r+6u);
+    let c=a+(e1+e2)*(1.0/3.0);
+    let d=c-world;
+    let dist2=dot(d,d);
+    let ce=cross(e1,e2);
+    let area2_sq=dot(ce,ce);
+    // Fast exact clamped solid-angle form factor for small/medium emissive triangles
+    // (area2 < 0.25 * dist2 -> skips Sutherland-Hodgman clipping + 6 atan2() calls).
+    if area2_sq<0.0625*dist2*dist2 && dist2>1e-8 {
+        let inv_d=inverseSqrt(dist2);
+        let dir=d*inv_d;
+        let nl=dot(shading,dir);
+        if nl<=0.0 { return RdiEval(vec3<f32>(0.0),shading,0.0); }
+        if !fg_emitter_faces(r,a,e1,e2,world) { return RdiEval(vec3<f32>(0.0),shading,0.0); }
+        let area2=sqrt(area2_sq);
+        let ne=abs(dot(ce,dir))/max(area2,1e-30);
+        let area=0.5*area2;
+        let omega=(area*ne)/(dist2+area*0.318309886);
+        let irrad=omega*nl;
+        if irrad<=1e-7 { return RdiEval(vec3<f32>(0.0),shading,0.0); }
+        let irrad_exp=exposed_product(rad,vec3<f32>(irrad));
+        return RdiEval(irrad_exp,dir,fg_luminance(irrad_exp));
+    }
     if !fg_emitter_faces(r,a,e1,e2,world) { return RdiEval(vec3<f32>(0.0),shading,0.0); }
     let sh=gi_emitter_sh(world,shading,a,a+e1,a+e2);
     if sh.x<=2.8e-7 { return RdiEval(vec3<f32>(0.0),shading,0.0); }
@@ -490,7 +518,9 @@ var<workgroup> rdi_wg_rays:atomic<u32>;
                 }
             }
             let is_cut_frame=fg_state[3]==0u;
-            let is_cold=is_cut_frame || (rdi_is_wide() && prev.m<=2u);
+            // Only cut/first frames trace stratified multi-ray cold samples; steady-state shadowed
+            // pixels keep 1 ray/px instead of looping 2-4 rays/px forever when prev.m <= 2.
+            let is_cold=is_cut_frame;
 
             // Spatiotemporal blue noise (Jimenez IGN + Golden Ratio / R2 temporal cycling):
             // high-frequency spatial spectrum + minimal 1D temporal discrepancy eliminates
@@ -599,9 +629,9 @@ var<workgroup> rdi_wg_rays:atomic<u32>;
                 }
             }
 
-            // 2) Emissive area triangles (1..100,000+ via exact scan <= 16 or power CDF > 16).
+            // 2) Emissive area triangles (1..100,000+ via exact scan <= 8 or power CDF > 8).
             if n_emit>0u {
-                if n_emit<=16u {
+                if n_emit<=8u {
                     for(var e=0u;e<n_emit;e+=1u) {
                         let ev=rdi_eval_emissive(e,s.world,s.shading);
                         if ev.p_hat<=0.0 { continue; }
@@ -624,7 +654,7 @@ var<workgroup> rdi_wg_rays:atomic<u32>;
                         }
                     }
                 } else {
-                    let m_em=16u;
+                    let m_em=select(4u,8u,is_cut_frame);
                     let h0=fg_hash(at^(frame*0x27d4eb2fu)^0x517cc1b7u);
                     for(var k=0u;k<m_em;k+=1u) {
                         let hk=fg_hash(h0^(k*0xc2b2ae35u));
@@ -1012,7 +1042,7 @@ var<workgroup> rdi_wg_rays:atomic<u32>;
             } else {
                 let r_c=rdi_load_res(wbank,at,n_px);
                 let rnd=fg_rand4(id.xy+vec2<u32>(53u,97u),frame);
-                let k_cnt=select(4u,6u,r_c.m<4u);
+                let k_cnt=select(3u,4u,r_c.m<4u);
                 let k_f=f32(k_cnt);
                 // Tight spatial reuse radius keeps crisp double shadows while avoiding 8-px correlated blotches.
                 let radius=select(2.5,4.0,r_c.m<4u);
@@ -1025,7 +1055,9 @@ var<workgroup> rdi_wg_rays:atomic<u32>;
                 var win_from_nbr=false;
                 var u_sel=rnd.y;
 
-                if r_c.light_id!=RDI_EMPTY || any(scratch.irrad>vec3<f32>(0.0)) || !fg_camera_still() {
+                // Only decode primary_hit/vertices when the camera/scene moves (for s.prev_world)
+                // or later when tracing a shadow ray; static frames already have p_c_fast & g_c.normal.
+                if !fg_camera_still() || fg_recently_changed() {
                     s=rdi_surface(id.xy,size);
                     if s.placement!=0u {
                         has_surf=true;
@@ -1089,14 +1121,6 @@ var<workgroup> rdi_wg_rays:atomic<u32>;
                     }
 
                     if r_q.light_id!=RDI_EMPTY && r_q.w_out>0.0 && r_q.p_hat>0.0 {
-                        if !has_surf {
-                            s=rdi_surface(id.xy,size);
-                            if s.placement!=0u {
-                                has_surf=true;
-                                eval_world=s.world;
-                                eval_shading=s.shading;
-                            }
-                        }
                         let p_q_at_c=rdi_eval_candidate(r_q.light_id,r_q.is_emissive,eval_world,eval_shading).p_hat;
                         if p_q_at_c>0.0 {
                             let denom_q=m_c*p_q_at_c+k_f*m_q*r_q.p_hat;
@@ -1134,8 +1158,11 @@ var<workgroup> rdi_wg_rays:atomic<u32>;
                 win.w_out=select(0.0,w_sum/max(win.p_hat,1e-30),win.light_id!=RDI_EMPTY && win.p_hat>0.0 && w_sum>0.0);
 
                 if win_from_nbr && win.light_id!=RDI_EMPTY && win.w_out>0.0 {
-                    let same_lit=win.light_id==r_c.light_id && win.is_emissive==r_c.is_emissive
-                        && r_c.w_out>0.0 && (!has_pen || (!win.is_emissive && win.light_id<lighting.count && lights[win.light_id].source.x==0.0));
+                    let same_emit_place=win.is_emissive && r_c.is_emissive && r_c.w_out>0.0
+                        && rdi_emitter_placement(win.light_id)==rdi_emitter_placement(r_c.light_id);
+                    let same_lit=(win.light_id==r_c.light_id && win.is_emissive==r_c.is_emissive
+                        && r_c.w_out>0.0 && (!has_pen || (!win.is_emissive && win.light_id<lighting.count && lights[win.light_id].source.x==0.0)))
+                        || (same_emit_place && !has_pen);
                     if !same_lit {
                         if !has_surf {
                             s=rdi_surface(id.xy,size);
@@ -1352,10 +1379,10 @@ var<workgroup> rdi_wg_rays:atomic<u32>;
 }
 
 // ============================================================================================
-// Passes 3..6: Penumbra-gated à-trous (step=1,3 standard; step=1,2,4,8 on rdi_wide)
+// Passes 3..5: Penumbra-gated à-trous (step=1,3 standard; step=1,2,4 on rdi_wide)
 // Zero-spill direct bounce-SH patch into gi_prepared (never touches gi_rx_sky[9] private array!).
 // ============================================================================================
-fn rdi_commit_to_gi_prepared(id:vec2<u32>, size:vec2<u32>, at:u32, n_px:u32, h:RdiHist) {
+fn rdi_commit_to_gi_prepared(at:u32, n_px:u32, surf_n:vec3<f32>, h:RdiHist) {
     let emit_irrad=h.irrad*h.emit_frac;
     let local_irrad=h.irrad*(1.0-h.emit_frac);
     let mark_local=rdi_has_local_lights();
@@ -1377,12 +1404,11 @@ fn rdi_commit_to_gi_prepared(id:vec2<u32>, size:vec2<u32>, at:u32, n_px:u32, h:R
         var b2=vec3<f32>(cz.y,cz.z,cz.w)*bs;
         var b3=vec3<f32>(cw.x,cw.y,cw.z)*bs;
 
-        let s=fg_surface_at(id,size,true);
         let inv_exp=1.0/max(lighting.exposure,1e-30);
         let e_unexp=emit_irrad*inv_exp;
-        let f_dir=select(s.shading,h.dir,dot(h.dir,s.shading)>0.0);
-        let dir_l1=mix(s.shading,f_dir,clamp(dot(f_dir,s.shading)*2.0,0.0,1.0));
-        let f_eff=dir_l1/max(dot(dir_l1,s.shading),0.5);
+        let f_dir=select(surf_n,h.dir,dot(h.dir,surf_n)>0.0);
+        let dir_l1=mix(surf_n,f_dir,clamp(dot(f_dir,surf_n)*2.0,0.0,1.0));
+        let f_eff=dir_l1/max(dot(dir_l1,surf_n),0.5);
         b0+=e_unexp*0.56418958;
         b1+=e_unexp*(0.48860251*f_eff.y);
         b2+=e_unexp*(0.48860251*f_eff.z);
@@ -1443,9 +1469,8 @@ fn rdi_filter_pass(id:vec2<u32>, lane:u32, step:i32, src_bank:u32, dst_bank:u32,
             if h_c.valid {
                 y_c=fg_luminance(h_c.irrad);
                 let skip_unlit=y_c<=1e-6 && h_c.var_luma<=1e-6 && h_c.pen_px<0.25;
-                let skip_narrow=(step>=8 && h_c.pen_px<step_f*0.65 && h_c.hist_n>=5.0 && h_c.var_luma<0.0002*y_c*y_c)
-                    || (step>=4 && h_c.hist_n>=10.0 && h_c.pen_px<1.0 && h_c.var_luma<0.00015*y_c*y_c)
-                    || (step==2 && h_c.hist_n>=12.0 && h_c.pen_px<0.8 && h_c.var_luma<0.0001*y_c*y_c);
+                let skip_narrow=(step>=4 && h_c.hist_n>=10.0 && h_c.pen_px<1.0 && h_c.var_luma<0.00015*y_c*y_c)
+                    || (step>=2 && h_c.hist_n>=12.0 && h_c.pen_px<0.8 && h_c.var_luma<0.0001*y_c*y_c);
                 need_filter=!(skip_unlit || skip_narrow);
                 if need_filter { atomicOr(&rdi_wg_rays,1u); }
             }
@@ -1462,7 +1487,7 @@ fn rdi_filter_pass(id:vec2<u32>, lane:u32, step:i32, src_bank:u32, dst_bank:u32,
     }
     if !h_c.valid || !need_filter || atomicLoad(&rdi_wg_rays)==0u {
         if is_final {
-            if h_c.valid { rdi_commit_to_gi_prepared(id,size,at,n_px,h_c); }
+            if h_c.valid { rdi_commit_to_gi_prepared(at,n_px,g_c.normal,h_c); }
         } else {
             rdi_store_hist(dst_bank,at,n_px,h_c);
         }
@@ -1479,23 +1504,26 @@ fn rdi_filter_pass(id:vec2<u32>, lane:u32, step:i32, src_bank:u32, dst_bank:u32,
     let wpp=pa*max(g_c.dist,0.05);
     let plane_tol=max(2.5*wpp*step_f,0.012);
 
-    // SVGF / NRD ReLAX 5-tap cross variance pre-filter: eliminates isolated zero-variance
-    // pixels that otherwise lock sandy noise inside multi-light shadows and mottled walls.
-    var v_acc=h_c.var_luma*2.0;
-    var v_w=2.0;
-    let v_offs=array<vec2<i32>,4>(vec2<i32>(-1,0),vec2<i32>(1,0),vec2<i32>(0,-1),vec2<i32>(0,1));
-    for(var vi=0u;vi<4u;vi+=1u) {
-        let vq=vec2<i32>(id)+v_offs[vi];
-        if any(vq<vec2<i32>(0)) || any(vq>=vec2<i32>(size)) { continue; }
-        let v_at=u32(vq.y)*size.x+u32(vq.x);
-        let vg=rdi_load_guide(wbank,v_at,n_px);
-        if !vg.valid || vg.ph!=g_c.ph || dot(g_c.normal,vg.normal)<0.94 { continue; }
-        let vh=rdi_load_hist(src_bank,v_at,n_px);
-        if !vh.valid { continue; }
-        v_acc+=vh.var_luma;
-        v_w+=1.0;
+    // SVGF / NRD ReLAX 5-tap cross variance pre-filter on pass 1 only (later passes read
+    // already-filtered out_var, saving 8 global memory loads per pixel on steps > 1).
+    var var_gauss=h_c.var_luma;
+    if step==1 {
+        var v_acc=h_c.var_luma*2.0;
+        var v_w=2.0;
+        let v_offs=array<vec2<i32>,4>(vec2<i32>(-1,0),vec2<i32>(1,0),vec2<i32>(0,-1),vec2<i32>(0,1));
+        for(var vi=0u;vi<4u;vi+=1u) {
+            let vq=vec2<i32>(id)+v_offs[vi];
+            if any(vq<vec2<i32>(0)) || any(vq>=vec2<i32>(size)) { continue; }
+            let v_at=u32(vq.y)*size.x+u32(vq.x);
+            let vg=rdi_load_guide(wbank,v_at,n_px);
+            if !vg.valid || vg.ph!=g_c.ph || dot(g_c.normal,vg.normal)<0.94 { continue; }
+            let vh=rdi_load_hist(src_bank,v_at,n_px);
+            if !vh.valid { continue; }
+            v_acc+=vh.var_luma;
+            v_w+=1.0;
+        }
+        var_gauss=v_acc/v_w;
     }
-    let var_gauss=v_acc/v_w;
     let std_c=sqrt(max(var_gauss,0.0));
     let soft_pen=smoothstep(1.0,8.0,h_c.pen_px);
     let young=clamp(1.0-(h_c.hist_n-1.0)/7.0,0.0,1.0);
@@ -1611,7 +1639,7 @@ fn rdi_filter_pass(id:vec2<u32>, lane:u32, step:i32, src_bank:u32, dst_bank:u32,
         clamp(sharp_sum*inv_w,0.0,1.0),
     );
     if is_final {
-        rdi_commit_to_gi_prepared(id,size,at,n_px,out_h);
+        rdi_commit_to_gi_prepared(at,n_px,g_c.normal,out_h);
     } else {
         rdi_store_hist(dst_bank,at,n_px,out_h);
     }
@@ -1622,6 +1650,13 @@ fn rdi_filter_pass(id:vec2<u32>, lane:u32, step:i32, src_bank:u32, dst_bank:u32,
     @builtin(local_invocation_index) lane:u32,
 ) {
     rdi_filter_pass(id.xy,lane,1,fg_write_bank(),2u,false);
+}
+
+@compute @workgroup_size(8,4) fn rdi_filter_2_commit(
+    @builtin(global_invocation_id) id:vec3<u32>,
+    @builtin(local_invocation_index) lane:u32,
+) {
+    rdi_filter_pass(id.xy,lane,3,2u,2u,true);
 }
 
 @compute @workgroup_size(8,4) fn rdi_filter_2(
@@ -1636,18 +1671,4 @@ fn rdi_filter_pass(id:vec2<u32>, lane:u32, step:i32, src_bank:u32, dst_bank:u32,
     @builtin(local_invocation_index) lane:u32,
 ) {
     rdi_filter_pass(id.xy,lane,4,fg_read_bank(),2u,true);
-}
-
-@compute @workgroup_size(8,4) fn rdi_filter_3(
-    @builtin(global_invocation_id) id:vec3<u32>,
-    @builtin(local_invocation_index) lane:u32,
-) {
-    rdi_filter_pass(id.xy,lane,4,fg_read_bank(),2u,false);
-}
-
-@compute @workgroup_size(8,4) fn rdi_filter_4(
-    @builtin(global_invocation_id) id:vec3<u32>,
-    @builtin(local_invocation_index) lane:u32,
-) {
-    rdi_filter_pass(id.xy,lane,8,2u,2u,true);
 }

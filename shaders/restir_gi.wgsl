@@ -787,18 +787,18 @@ fn rgi_filter_pass(id:vec2<u32>,step:i32,src_bank:u32,dst_bank:u32) {
         bnc_sum=h_c.bounce;
         w_sum=1.0;
     }
-    // 5x5 B-spline Gaussian à-trous (1, 4, 6, 4, 1)/16 across step=1,2,4 gives a silky ±14
-    // half-res (±28 full-res) coplanar diffuse GI footprint with strict midpoint plane locks.
-    let kw=array<f32,5>(0.0625,0.25,0.375,0.25,0.0625);
+    // 3x3 B-spline à-trous across step=1,2,4 spans a ±7 half-res (±14 full-res = 29x29 px)
+    // smooth coplanar diffuse GI footprint with 3x fewer global memory loads than 5x5.
+    let kw=array<f32,3>(0.25,0.5,0.25);
 
-    for(var dy=-2;dy<=2;dy+=1) {
-        for(var dx=-2;dx<=2;dx+=1) {
+    for(var dy=-1;dy<=1;dy+=1) {
+        for(var dx=-1;dx<=1;dx+=1) {
             if dx==0 && dy==0 {continue;}
             let ox=dx*eff_step;
             let oy=dy*eff_step;
             let q=vec2<i32>(id)+vec2<i32>(ox,oy);
             if any(q<vec2<i32>(0)) || any(q>=vec2<i32>(h_size)) {continue;}
-            if eff_step>1 || abs(dx)==2 || abs(dy)==2 {
+            if eff_step>1 {
                 let m=vec2<i32>(id)+vec2<i32>(ox/2,oy/2);
                 let gm=rgi_load_geom(wbank,u32(m.y)*h_size.x+u32(m.x),half_px);
                 if !gm.valid || dot(g_c.normal,gm.normal)<0.88 {continue;}
@@ -809,7 +809,7 @@ fn rgi_filter_pass(id:vec2<u32>,step:i32,src_bank:u32,dst_bank:u32) {
             let g_q=rgi_load_geom(wbank,q_idx,half_px);
             if !g_q.valid {continue;}
             let nd=dot(g_c.normal,g_q.normal);
-            if nd<select(0.88,0.94,eff_step>1 || abs(dx)==2 || abs(dy)==2) {continue;}
+            if nd<select(0.88,0.94,eff_step>1) {continue;}
             let dp=g_q.world-g_c.world;
             let perr=abs(dot(unit_normal(g_c.normal+g_q.normal),dp));
             if perr>plane_tol {continue;}
@@ -828,7 +828,7 @@ fn rgi_filter_pass(id:vec2<u32>,step:i32,src_bank:u32,dst_bank:u32) {
                 let lr=max(log2((e_q+0.35)/(max(e_c,0.15)+0.35))-1.8,0.0);
                 lw=exp(-lr*lr*0.6);
             }
-            let k_w=(kw[dx+2]*kw[dy+2])*(1.0/0.140625);
+            let k_w=(kw[dx+1]*kw[dy+1])*4.0;
             let w=k_w*n16*pw*id_w*lw;
             if w<=1e-5 {continue;}
             for(var k=0u;k<4u;k+=1u) {

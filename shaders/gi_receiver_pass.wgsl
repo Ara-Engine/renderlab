@@ -59,23 +59,22 @@ fn rl_rdi_direct_diffuse_impl(n:vec3<f32>)->vec3<f32> {
 }
 fn rl_rdi_direct_specular_impl(input:SurfaceInput, n:vec3<f32>, v:vec3<f32>, base:vec3<f32>, metal:f32, rough:f32)->vec3<f32> {
     if !rl_rdi_valid || !rl_term(RL_TERM_LIGHTS) { return vec3<f32>(0.0); }
-    // Matte & semi-rough dielectrics (f0=0.04, rough >= 0.45) reuse the denoised ReSTIR DI
+    // Matte & semi-rough dielectrics (f0=0.04, rough >= 0.40) reuse the denoised ReSTIR DI
     // irradiance & dominant direction with zero extra light loop and zero shadow rays.
-    if rough>=0.45 && metal<0.05 {
+    if rough>=0.40 && metal<0.05 {
         let ndl=max(dot(n,rl_rdi_dir),0.15);
         return min(rl_rdi_irrad*(brdf_specular(n,v,rl_rdi_dir,base,metal,rough)/ndl),vec3<f32>(65504.0));
     }
     // Glossy & metallic surfaces: evaluate unshadowed lights exactly, trace deterministic
-    // visibility for up to the 3 strongest shadowed specular highlights (zero 1-SPP RIS
-    // fireflies on multi-light scenes!), and modulate the dim multi-light tail by the
-    // denoised ReSTIR DI visibility ratio.
+    // visibility for up to the 2 strongest shadowed specular highlights through a single
+    // static call site (avoiding 3x inlined software-BVH register bloat on Non-RT shading),
+    // and modulate the dim multi-light tail by the denoised ReSTIR DI visibility ratio.
     let total=rl_light_total();
     var spec_out=vec3<f32>(0.0);
     var tail_spec=vec3<f32>(0.0);
     var unocc_diff_l=0.0;
     var top0_i=0xffffffffu; var top0_w=0.0; var top0_spec=vec3<f32>(0.0); var top0_s:LightSample;
     var top1_i=0xffffffffu; var top1_w=0.0; var top1_spec=vec3<f32>(0.0); var top1_s:LightSample;
-    var top2_i=0xffffffffu; var top2_w=0.0; var top2_spec=vec3<f32>(0.0); var top2_s:LightSample;
 
     for(var i=0u;i<total;i+=1u) {
         let idx=rl_light_index(i);
@@ -94,43 +93,28 @@ fn rl_rdi_direct_specular_impl(input:SurfaceInput, n:vec3<f32>, v:vec3<f32>, bas
         unocc_diff_l+=dot(d_irrad,vec3<f32>(0.2126,0.7152,0.0722));
         if w<=1e-6 { continue; }
         if w>top0_w {
-            if top2_i!=0xffffffffu { tail_spec+=top2_spec; }
-            top2_i=top1_i; top2_w=top1_w; top2_spec=top1_spec; top2_s=top1_s;
+            if top1_i!=0xffffffffu { tail_spec+=top1_spec; }
             top1_i=top0_i; top1_w=top0_w; top1_spec=top0_spec; top1_s=top0_s;
             top0_i=idx; top0_w=w; top0_spec=c; top0_s=s;
         } else if w>top1_w {
-            if top2_i!=0xffffffffu { tail_spec+=top2_spec; }
-            top2_i=top1_i; top2_w=top1_w; top2_spec=top1_spec; top2_s=top1_s;
+            if top1_i!=0xffffffffu { tail_spec+=top1_spec; }
             top1_i=idx; top1_w=w; top1_spec=c; top1_s=s;
-        } else if w>top2_w {
-            if top2_i!=0xffffffffu { tail_spec+=top2_spec; }
-            top2_i=idx; top2_w=w; top2_spec=c; top2_s=s;
         } else {
             tail_spec+=c;
         }
     }
 
-    // Deterministic center-of-source ray for crisp, noise-free specular highlights on glossy/metal.
+    // Single static rl_rdi_spec_vis call site keeps shading occupancy high on Non-RT.
     let u_center=vec2<f32>(0.0,0.0);
-    if top0_i!=0xffffffffu {
-        let v0=rl_rdi_spec_vis(input,top0_s,u_center);
-        spec_out=min(spec_out+top0_spec*v0,vec3<f32>(65504.0));
-        if top1_i!=0xffffffffu {
-            if top1_w>0.03*top0_w {
-                let v1=rl_rdi_spec_vis(input,top1_s,u_center);
-                spec_out=min(spec_out+top1_spec*v1,vec3<f32>(65504.0));
-            } else {
-                tail_spec+=top1_spec;
-            }
-        }
-        if top2_i!=0xffffffffu {
-            if top2_w>0.06*top0_w && (rough<0.32 || metal>=0.5) {
-                let v2=rl_rdi_spec_vis(input,top2_s,u_center);
-                spec_out=min(spec_out+top2_spec*v2,vec3<f32>(65504.0));
-            } else {
-                tail_spec+=top2_spec;
-            }
-        }
+    let trace_top1=top1_i!=0xffffffffu && top1_w>0.05*top0_w;
+    if top1_i!=0xffffffffu && !trace_top1 { tail_spec+=top1_spec; }
+    let n_spec=select(0u,select(1u,2u,trace_top1),top0_i!=0xffffffffu);
+    for(var sk=0u;sk<n_spec;sk+=1u) {
+        var ss=top0_s;
+        if sk!=0u { ss=top1_s; }
+        let sc=select(top1_spec,top0_spec,sk==0u);
+        let vs=rl_rdi_spec_vis(input,ss,u_center);
+        spec_out=min(spec_out+sc*vs,vec3<f32>(65504.0));
     }
     if any(tail_spec>vec3<f32>(1e-6)) {
         let rdi_l=dot(max(rl_rdi_irrad,vec3<f32>(0.0)),vec3<f32>(0.2126,0.7152,0.0722));

@@ -367,7 +367,7 @@ struct RgiPipelines {
     /// Unified ReSTIR DI (Slice 2): sample, spatial, filter1 (1), filter2 (2),
     /// filter3_commit (4 -> gi_prepared) for standard local lights, plus filter3 (4) and
     /// filter4 (8 -> gi_prepared) for wide-penumbra emissives/large area lights.
-    rdi: [Owned<wgpu::ComputePipeline>; 7],
+    rdi: [Owned<wgpu::ComputePipeline>; 6],
     rdi_group: Owned<wgpu::BindGroupLayout>,
 }
 
@@ -1006,10 +1006,9 @@ impl Renderer {
                     build_entry(&rdi_layout, "rdi_sample"),
                     build_entry(&rdi_layout, "rdi_spatial"),
                     build_entry(&rdi_layout, "rdi_filter_1"),
+                    build_entry(&rdi_layout, "rdi_filter_2_commit"),
                     build_entry(&rdi_layout, "rdi_filter_2"),
                     build_entry(&rdi_layout, "rdi_filter_3_commit"),
-                    build_entry(&rdi_layout, "rdi_filter_3"),
-                    build_entry(&rdi_layout, "rdi_filter_4"),
                 ],
                 rdi_group,
             });
@@ -1133,16 +1132,15 @@ impl Renderer {
                     ],
                 });
                 let full_grid = [target.size[0].div_ceil(8), target.size[1].div_ceil(4)];
-                let [rdi_sample, rdi_spatial, rdi_filter_1, rdi_filter_2, rdi_filter_3_commit, rdi_filter_3, rdi_filter_4] = &rgi.rdi;
+                let [rdi_sample, rdi_spatial, rdi_filter_1, rdi_filter_2_commit, rdi_filter_2, rdi_filter_3_commit] = &rgi.rdi;
                 dispatch("rdi_sample", rdi_sample, &rdi_bg, Some(full_grid));
                 dispatch("rdi_spatial", rdi_spatial, &rdi_bg, Some(full_grid));
                 dispatch("rdi_filter_1", rdi_filter_1, &rdi_bg, Some(full_grid));
-                dispatch("rdi_filter_2", rdi_filter_2, &rdi_bg, Some(full_grid));
                 if target.rdi_wide {
-                    dispatch("rdi_filter_3", rdi_filter_3, &rdi_bg, Some(full_grid));
-                    dispatch("rdi_filter_4", rdi_filter_4, &rdi_bg, Some(full_grid));
-                } else {
+                    dispatch("rdi_filter_2", rdi_filter_2, &rdi_bg, Some(full_grid));
                     dispatch("rdi_filter_3", rdi_filter_3_commit, &rdi_bg, Some(full_grid));
+                } else {
+                    dispatch("rdi_filter_2", rdi_filter_2_commit, &rdi_bg, Some(full_grid));
                 }
             }
             return;
@@ -1263,7 +1261,7 @@ mod tests {
                 assert!(matches!(written, Ok(Ok(_))), "SPIR-V of {}", entry.name);
                 checked += 1;
             }
-            assert!(checked >= 14, "expected rgi_* (6) + rdi_* (7) + gi_receiver_pass (1) entries, got {checked}");
+            assert!(checked >= 13, "expected rgi_* (6) + rdi_* (6) + gi_receiver_pass (1) entries, got {checked}");
         }
     }
     #[test]
